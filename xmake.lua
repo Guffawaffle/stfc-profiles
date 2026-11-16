@@ -15,6 +15,36 @@ add_repositories("stfc-profiles-packages " .. path.join(os.scriptdir(), "xmake-p
 add_requires("spdlog", "spud v0.2.0-8")
 includes("xmake/library.lua")
 
+if is_plat("macosx") then
+    target("mac-runtime-api-fixture")
+        set_kind("shared")
+        set_default(false)
+        set_filename("GameAssembly.dylib")
+        set_targetdir("$(builddir)/$(plat)/$(arch)/$(mode)/mac-runtime-api-fixture.app/Contents/Frameworks")
+        add_files("tests/macos_runtime_api_fixture.cc")
+    target_end()
+    target("mac-runtime-api-tests")
+        set_kind("binary")
+        set_default(false)
+        set_targetdir("$(builddir)/$(plat)/$(arch)/$(mode)/mac-runtime-api-fixture.app/Contents/MacOS")
+        add_deps("mac-runtime-api-fixture", {inherit = false})
+        add_files("tests/macos_runtime_api_test.cc")
+        add_ldflags("-Wl,-export_dynamic", {force = true})
+        set_exceptions("cxx")
+    target_end()
+    target("mac-launch-fixture")
+        set_kind("shared")
+        add_files("tests/macos_launch_fixture.cc")
+    target_end()
+    target("mac-launch-tests")
+        set_kind("binary")
+        add_deps("mac-launch-fixture", "mac-runtime-api-tests", {inherit = false})
+        add_deps("stfc-profiles-core")
+        add_files("tests/macos_launch_test.cc", "src/c_api.cc")
+        set_exceptions("cxx")
+    target_end()
+end
+
 for _, entry in ipairs({
     {"identity-tests", "tests/identity_test.cc"},
     {"consumer-smoke", "tests/consumer_smoke.cc"},

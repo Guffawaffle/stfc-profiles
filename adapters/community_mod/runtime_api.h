@@ -10,6 +10,10 @@
 #include <Windows.h>
 #else
 #include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <filesystem>
+#include <memory>
+#include <vector>
 #endif
 
 namespace stfc::profiles::community_mod::detail {
@@ -40,7 +44,8 @@ struct RuntimeApi {
     if (!module) throw std::runtime_error("GameAssembly.dll is unavailable");
     const auto symbol = [module](const char* name) -> void* { return reinterpret_cast<void*>(GetProcAddress(module,name)); };
 #else
-    const auto symbol = [](const char* name) -> void* { return dlsym(RTLD_DEFAULT,name); };
+    game_assembly_.reset(LoadedGameAssembly());
+    const auto symbol = [this](const char* name) -> void* { return dlsym(game_assembly_.get(),name); };
 #endif
 #define BIND(name) name = reinterpret_cast<decltype(name)>(symbol("il2cpp_" #name)); if (!name) throw std::runtime_error("required il2cpp API is unavailable: " #name)
     BIND(domain_get); BIND(domain_get_assemblies); BIND(assembly_get_image); BIND(image_get_name);
@@ -99,5 +104,29 @@ struct RuntimeApi {
     std::memcpy(&pointer,found,sizeof(pointer));
     return pointer;
   }
+#if !_WIN32
+private:
+  struct ModuleCloser {
+    void operator()(void* module) const noexcept { if (module) dlclose(module); }
+  };
+  std::unique_ptr<void,ModuleCloser> game_assembly_;
+
+  static void* LoadedGameAssembly() {
+    std::vector<char> executable(1024);
+    auto size=static_cast<std::uint32_t>(executable.size());
+    if (_NSGetExecutablePath(executable.data(),&size)!=0) {
+      executable.resize(size);
+      if (_NSGetExecutablePath(executable.data(),&size)!=0)
+        throw std::runtime_error("game executable path is unavailable");
+    }
+    const auto library=(std::filesystem::canonical(executable.data()).parent_path()
+        / "../Frameworks/GameAssembly.dylib").lexically_normal();
+    // The host exports data pointers with these same API names. Resolve only
+    // code from its already-loaded game image, and retain that image while used.
+    auto module=dlopen(library.c_str(),RTLD_NOW | RTLD_NOLOAD | RTLD_FIRST);
+    if (!module) throw std::runtime_error("loaded GameAssembly.dylib is unavailable");
+    return module;
+  }
+#endif
 };
 } // namespace stfc::profiles::community_mod::detail
