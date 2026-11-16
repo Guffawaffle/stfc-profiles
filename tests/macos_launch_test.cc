@@ -40,6 +40,19 @@ int main(int argc, char** argv)
       return 0;
     }
     Check(argc == 2, "pass the synthetic runtime library");
+    const auto runtime_api_test = fs::canonical(argv[0]).parent_path()
+        / "mac-runtime-api-fixture.app/Contents/MacOS/mac-runtime-api-tests";
+    Check(fs::is_regular_file(runtime_api_test), "isolated RuntimeApi regression executable missing");
+    const auto runtime_api_child = fork();
+    Check(runtime_api_child >= 0, "could not start isolated RuntimeApi regression");
+    if (!runtime_api_child) {
+      execl(runtime_api_test.c_str(), runtime_api_test.c_str(), static_cast<char*>(nullptr));
+      _exit(190);
+    }
+    int runtime_api_status = 0;
+    Check(waitpid(runtime_api_child, &runtime_api_status, 0) == runtime_api_child
+          && WIFEXITED(runtime_api_status) && WEXITSTATUS(runtime_api_status) == 0,
+          "isolated RuntimeApi regression failed");
     const auto library = fs::canonical(argv[1]);
     Check(detail::HasMacLaunchContract(library), "native runtime contract missing");
     Check(!detail::HasMacLaunchContract(fs::canonical(argv[0])), "executable was accepted as a dylib");
