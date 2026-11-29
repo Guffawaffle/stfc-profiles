@@ -3,6 +3,7 @@
 #include "stfc_profiles/session.h"
 #include "stfc_profiles/user_import.h"
 #include "stfc_profiles/macos_browser_policy.h"
+#include "../src/catalog_error.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <filesystem>
@@ -138,6 +139,7 @@ void Help()
            <<"  --approve-elevation shows the explanation, then opens native Windows approval if needed.\n"
            <<"stfc-profiles rename --profile ID NAME\n"
            <<"stfc-profiles edit --profile ID [--game PATH]\n"
+           <<"stfc-profiles label --profile ID [--expected-revision REVISION] [--archived]\n"
            <<"stfc-profiles launch --profile ID [--game PATH]\n"
            <<"  macOS: --game is the app's Contents/MacOS directory; --runtime is the bundled dylib.\n"
            <<"  macOS sign-in: --browser chrome|edge [--browser-mode isolated|incognito-test].\n"
@@ -449,7 +451,7 @@ int Run(const std::vector<std::string>& input)
       }
       Required(args,"--game");
     }
-    if (!installation && args.operation!="list" && args.operation!="create" && args.operation!="rename" && args.operation!="edit"
+    if (!installation && args.operation!="list" && args.operation!="create" && args.operation!="rename" && args.operation!="edit" && args.operation!="label"
         && args.operation!="archive" && args.operation!="restore" && args.operation!="delete"
         && args.operation!="launch" && args.operation!="sessions" && args.operation!="shortcut" && args.operation!="catalog-location" && args.operation!="import-sources"
         && args.operation!="ensure-default" && args.operation!="resolve-default"
@@ -464,7 +466,7 @@ int Run(const std::vector<std::string>& input)
     if (args.values.contains("--game") && !installation && args.operation!="create" && args.operation!="edit"
         && args.operation!="launch" && args.operation!="shortcut" && args.operation!="register-installation")
       throw std::runtime_error("--game is not accepted for this command");
-    if (args.values.contains("--expected-revision") && args.operation!="rename" && args.operation!="edit"
+    if (args.values.contains("--expected-revision") && args.operation!="rename" && args.operation!="edit" && args.operation!="label"
         && args.operation!="archive" && args.operation!="restore" && args.operation!="delete")
       throw std::runtime_error("--expected-revision applies only to catalog mutation commands");
     if (args.values.contains("--expected-version") && args.operation!="update-game")
@@ -511,10 +513,10 @@ int Run(const std::vector<std::string>& input)
       if (!args.permanent || !args.archived) throw std::runtime_error("permanent deletion requires --archived --permanent");
       request["permanent"]=true;
     } else if (args.permanent) throw std::runtime_error("--permanent applies only to delete");
-    if (args.archived && args.operation!="list" && args.operation!="delete")
-      throw std::runtime_error("--archived applies only to list and delete");
+    if (args.archived && args.operation!="list" && args.operation!="delete" && args.operation!="label")
+      throw std::runtime_error("--archived applies only to list, label and delete");
     Json selected;
-    if (args.operation=="rename" || args.operation=="edit" || args.operation=="archive"
+    if (args.operation=="rename" || args.operation=="edit" || args.operation=="label" || args.operation=="archive"
         || args.operation=="restore" || args.operation=="delete" || args.operation=="shortcut") {
       Json query{{"operation","list"},{"archived",args.operation=="restore" || args.archived}};
       if (request.contains("root")) query["root"]=request["root"];
@@ -556,6 +558,14 @@ int Run(const std::vector<std::string>& input)
       if (response.contains("issues") && !response.at("issues").empty()) std::cerr<<response.at("issues").dump(2)<<'\n';
     } else std::cout<<response.dump(2)<<'\n';
     return response.value("ok",false)?0:1;
+  } catch (const stfc::profiles::CatalogError& error) {
+    const auto failure=stfc::profiles::detail::CatalogErrorJson(error);
+    if (json_output) std::cout<<Json{{"apiVersion",2},{"ok",false},{"error",failure}}.dump()<<'\n';
+    else {
+      std::cerr<<"STFC Profiles: "<<error.what()<<'\n';
+      if (failure.contains("diagnostics")) std::cerr<<failure.at("diagnostics").dump()<<'\n';
+    }
+    return 1;
   } catch (const std::exception& error) {
     if (json_output) std::cout<<Failure("invalid_command",error.what()).dump()<<'\n';
     else std::cerr<<"STFC Profiles: "<<error.what()<<"\nUse stfc-profiles --help for commands.\n";

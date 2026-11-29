@@ -52,6 +52,9 @@ try {
     $created = Invoke-ProfileCli -CliArguments @('create', 'Science Ω')
     $profileId = $created.profile.id
     if ($profileId -notmatch '^[0-9a-f]{32}$') { throw 'CLI create did not return an immutable profile ID.' }
+    $labelled = Invoke-ProfileCli -CliArguments @('label', '--profile', $profileId, '--expected-revision', $created.profile.revision)
+    if ($labelled.profile.id -ne $profileId -or $labelled.profile.revision -ne $created.profile.revision) { throw 'CLI label changed profile identity or revision.' }
+    Invoke-ProfileCli -CliArguments @('label', '--profile', $profileId, '--expected-revision', 'stale') -ExpectedSuccess $false | Out-Null
     $listed = Invoke-ProfileCli -CliArguments @('list')
     if ($listed.profiles.Count -ne 1 -or $listed.profiles[0].id -ne $profileId) { throw 'CLI list disagreed with shared catalog.' }
     $renamed = Invoke-ProfileCli -CliArguments @('rename', '--profile', $profileId, 'Engineering Ω')
@@ -88,6 +91,8 @@ try {
     Invoke-ProfileCli -CliArguments @('archive', '--profile', $profileId) | Out-Null
     $active = Invoke-ProfileCli -CliArguments @('list')
     $archived = Invoke-ProfileCli -CliArguments @('list', '--archived')
+    $archiveLabel = Invoke-ProfileCli -CliArguments @('label', '--profile', $profileId, '--archived')
+    if ($archiveLabel.profile.id -ne $profileId -or $archiveLabel.profile.state -ne 'archived') { throw 'CLI label resolved the wrong catalog state.' }
     if ($active.profiles.Count -ne 0 -or $archived.profiles.Count -ne 1 -or $archived.profiles[0].id -ne $profileId) {
         throw 'CLI archive did not preserve identity in the correct catalog bucket.'
     }

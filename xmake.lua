@@ -49,6 +49,7 @@ for _, entry in ipairs({
     {"identity-tests", "tests/identity_test.cc"},
     {"consumer-smoke", "tests/consumer_smoke.cc"},
     {"prefs-store-tests", "tests/prefs_store_test.cc"},
+    {"profile-label-tests", "tests/profile_label_test.cc"},
     {"catalog-tests", "tests/catalog_test.cc"},
     {"stfc-profiles", "cli/main.cc"}
 }) do

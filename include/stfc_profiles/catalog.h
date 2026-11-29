@@ -1,19 +1,36 @@
 #pragma once
 
 #include <filesystem>
+#include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace stfc::profiles {
 
+// Numeric process-observation evidence only. No executable, arguments, account
+// data or browser URL is included in a diagnostic.
+struct ProcessInspectionDiagnostic {
+  struct Call { int result = 0; int error = 0; };
+  std::string stage;
+  std::uint32_t process_id = 0;
+  int expected_info_bytes = 0;
+  Call proc_pidinfo;
+  std::optional<Call> kill;
+  std::optional<Call> proc_pidpath;
+};
+
 class CatalogError : public std::runtime_error {
 public:
-  CatalogError(std::string code, std::string message)
-      : std::runtime_error(std::move(message)), code_(std::move(code)) {}
+  CatalogError(std::string code, std::string message,
+               std::optional<ProcessInspectionDiagnostic> diagnostic = std::nullopt)
+      : std::runtime_error(std::move(message)), code_(std::move(code)), diagnostic_(std::move(diagnostic)) {}
   const std::string& Code() const noexcept { return code_; }
+  const std::optional<ProcessInspectionDiagnostic>& ProcessDiagnostic() const noexcept { return diagnostic_; }
 private:
   std::string code_;
+  std::optional<ProcessInspectionDiagnostic> diagnostic_;
 };
 
 std::filesystem::path DefaultCatalogRoot();

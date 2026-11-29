@@ -3,6 +3,8 @@
 #include "stfc_profiles/browser_launch.h"
 #include "stfc_profiles/prefs_store.h"
 #include "stfc_profiles/session.h"
+#include "stfc_profiles/profile_label.h"
+#include "../src/catalog_error.h"
 #if __APPLE__
 #include "../src/prefs_crypto.h"
 #endif
@@ -96,6 +98,84 @@ void CatalogLocationIsReadOnly()
   Fixture f;
   const auto rejected=f.Call({{"operation","catalog-location"}});
   Check(!rejected.value("ok",false)&&fs::is_empty(f.root),"read-only location request published catalog state");
+}
+void ProcessDiagnosticsRetainTheOriginalObservation()
+{
+  const CatalogError ordinary("busy", "The profile is in use.");
+  Check(detail::CatalogErrorJson(ordinary)==Json{{"code","busy"},{"message","The profile is in use."}},
+      "ordinary errors gained unrelated process diagnostics");
+  ProcessInspectionDiagnostic observed;
+  observed.stage="launch.suspended-child";observed.process_id=123;observed.expected_info_bytes=136;
+  observed.proc_pidinfo=detail::CaptureProcessCall([] { errno=EACCES;return 0; });
+  observed.kill=detail::CaptureProcessCall([] { return 0; });
+  errno=EINVAL;
+  const CatalogError failure("process_unobservable","A session process could not be inspected safely.",observed);
+  Check(std::string(failure.what())=="A session process could not be inspected safely.",
+      "process details changed the concise user message");
+  const Json expected{{"code","process_unobservable"},{"message",failure.what()},
+      {"diagnostics",{{"schemaVersion",1},{"platform","macos"},{"stage","launch.suspended-child"},
+          {"processId",123},{"procPidinfo",{{"result",0},{"errno",EACCES},{"expectedBytes",136}}},
+          {"kill",{{"result",0},{"errno",0}}}}}};
+  Check(detail::CatalogErrorJson(failure)==expected,"later calls overwrote process inspection evidence");
+  CatalogError copied=failure;CatalogError moved=std::move(copied);
+  Check(detail::CatalogErrorJson(moved)==expected,"exception transfer discarded process diagnostics");
+  observed.kill=detail::CaptureProcessCall([] { errno=EPERM;return -1; });
+  Check(detail::CatalogErrorJson(CatalogError("process_unobservable",failure.what(),observed))
+      .at("diagnostics").at("kill")==Json{{"result",-1},{"errno",EPERM}},
+      "permission-denied liveness evidence was lost");
+  observed.stage="launch.readiness.child";
+  observed.proc_pidinfo=detail::CaptureProcessCall([] { return 136; });
+  observed.kill.reset();
+  observed.proc_pidpath=detail::CaptureProcessCall([] { errno=ENOENT;return -1; });
+  errno=ERANGE;
+  const auto path=detail::CatalogErrorJson(CatalogError("process_unobservable",
+      "A session executable path could not be inspected safely.",observed)).at("diagnostics");
+  Check(path.at("stage")=="launch.readiness.child" && !path.contains("kill")
+      && path.at("procPidinfo")==Json{{"result",136},{"errno",0},{"expectedBytes",136}}
+      && path.at("procPidpath")==Json{{"result",-1},{"errno",ENOENT}},
+      "path failure lost its stage or original syscall observations");
+}
+void LabelsAreExplicitAndAdvisory()
+{
+  Fixture f;const auto profile=f.Create("Label sample");const auto id=profile.at("id").get<std::string>();
+  const auto directory=fs::u8path(profile.at("directory").get<std::string>());
+  const auto marker=directory/ProfileLabelFilename("Label sample");
+  const auto metadata=FixtureBytes(directory/"metadata.json");
+  const auto marker_bytes=FixtureBytes(marker);const auto marker_data=Json::parse(marker_bytes);
+  Check(marker_data.at("profileId")==id && marker_data.at("displayName")=="Label sample",
+      "new profile omitted its advisory label identity");
+  fs::remove(marker);
+  const auto listed=f.Call({{"operation","list"}});
+  const auto paths=f.Call({{"operation","paths"},{"id",id}});
+  Check(listed.value("ok",false) && paths.value("ok",false) && !fs::exists(marker),
+      "read-only catalog discovery wrote an advisory label");
+  for(const auto& request:std::vector<Json>{
+      {{"operation","label"},{"id",id}},
+      {{"operation","label"},{"id",id},{"expectedRevision","stale"}}}) {
+    const auto refused=f.Call(request);
+    Check(!refused.value("ok",false) && !fs::exists(marker),"label ignored revision admission");
+  }
+  const auto labelled=f.Call({{"operation","label"},{"id",id},{"expectedRevision",profile.at("revision")}});
+  Check(labelled.value("ok",false) && !labelled.contains("labelWarning")
+      && labelled.at("profile")==profile && FixtureBytes(marker)==marker_bytes
+      && FixtureBytes(directory/"metadata.json")==metadata,
+      "explicit label changed catalog identity/metadata or omitted its marker");
+  std::ofstream(marker,std::ios::trunc|std::ios::binary)<<"unrelated player note\n";
+  const auto refused=f.Call({{"operation","label"},{"id",id},{"expectedRevision",profile.at("revision")}});
+  Check(refused.value("ok",false) && !refused.value("labelWarning",std::string{}).empty()
+      && FixtureBytes(marker)=="unrelated player note\n" && f.Find(id)==profile,
+      "advisory label conflict overwrote foreign data or invalidated the profile");
+  fs::remove(marker);
+  auto archive=f.Mutate("archive",id);Check(archive.value("ok",false),archive.dump());
+  const auto archived=f.Find(id,true);const auto archived_marker=f.root/"archives"/id/marker.filename();
+  const auto archived_label=f.Call({{"operation","label"},{"id",id},{"archived",true},
+      {"expectedRevision",archived.at("revision")}});
+  Check(archived_label.value("ok",false) && archived_label.at("profile")==archived
+      && FixtureBytes(archived_marker)==marker_bytes,"archived label lost its ID or changed metadata");
+  fs::remove(archived_marker);
+  const auto restored=f.Mutate("restore",id,true);
+  Check(restored.value("ok",false) && FixtureBytes(marker)==marker_bytes
+      && FixtureBytes(directory/"metadata.json")==metadata,"restore did not retain its label/metadata identity");
 }
 void BrowserChoicesAreExplicitAndClosed()
 {
@@ -484,6 +564,7 @@ void LifecycleRequiresBothWriterAndBrowserInactivity()
   }
   {
     SessionLease lease(f.root,id);ProfilePrefsStore store(f.root,id,ProfileOpenMode::New,lease);
+    Check(lease.DisplayName()=="Lifecycle","session label was not captured from validated profile metadata");
     store.SetInt(u"synthetic-account",22);lease.MarkReady();
     const auto denied=f.Mutate("archive",id);
     Check(!denied.value("ok",false),"archive moved profile with live preference writer");
@@ -610,7 +691,8 @@ int main(int argc,char** argv)
     }
 #endif
     if (argc==4 && std::string_view(argv[1])=="--hold-lease") return HoldLease(fs::u8path(argv[2]),argv[3]);
-    CatalogLocationIsReadOnly();BrowserChoicesAreExplicitAndClosed();BrowserCatalogOptionsFailBeforeStorage();
+    CatalogLocationIsReadOnly();ProcessDiagnosticsRetainTheOriginalObservation();LabelsAreExplicitAndAdvisory();
+    BrowserChoicesAreExplicitAndClosed();BrowserCatalogOptionsFailBeforeStorage();
 #if _WIN32
     DefaultIsTypedMetadataOnly();NativeApiProjectsTypedDefault();InstallationRegistrationsBindPhysicalDirectories();OrdinaryLaunchDoesNotRequestIsolation();
 #endif

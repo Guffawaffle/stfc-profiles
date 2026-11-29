@@ -5,7 +5,9 @@
 #include "stfc_profiles/identity.h"
 #include "stfc_profiles/prefs_store.h"
 #include "stfc_profiles/user_import.h"
+#include "stfc_profiles/profile_label.h"
 #include "prefs_crypto.h"
+#include "catalog_error.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -45,6 +47,11 @@ using Json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 [[noreturn]] void Fail(std::string code, std::string message)
 { throw CatalogError(std::move(code), std::move(message)); }
+Json WithLabelWarning(Json response, std::string_view warning)
+{
+  if (!warning.empty()) response["labelWarning"] = std::string(warning);
+  return response;
+}
 std::string Utf8(const fs::path& path)
 { const auto value = path.u8string(); return {value.begin(), value.end()}; }
 fs::path Path(std::string_view value)
@@ -510,7 +517,7 @@ Entry Load(const fs::path& root, std::string_view id, bool archived)
           && property.key() != "ownerUserId" && property.key() != "gameDirectory" && property.key() != "preferredInstallationId")
         Fail("invalid_metadata", "Default metadata must not contain isolated preference or lifecycle fields.");
     for (const auto& file : fs::directory_iterator(directory))
-      if (file.path().filename() != "metadata.json" && !file.path().filename().string().starts_with(".write-")
+      if (file.path().filename() != "metadata.json" && !Utf8(file.path().filename()).starts_with(".write-")
           && !FinderMetadata(file.path()))
         Fail("invalid_metadata", "Default contains descriptor metadata only; external Windows setup data must stay outside it.");
   } else if (metadata["schemaVersion"] != 1 || metadata.contains("kind")
@@ -526,7 +533,7 @@ Entry Load(const fs::path& root, std::string_view id, bool archived)
   if (!preferred.empty()) ValidateId(preferred);
   // Unresolved interrupted metadata writes must be inspected before mutation.
   for (const auto& file : fs::directory_iterator(directory))
-    if (file.path().filename().string().starts_with(".write-"))
+    if (Utf8(file.path().filename()).starts_with(".write-"))
       Fail("interrupted_write", "An interrupted metadata write needs inspection: " + Utf8(file.path()));
   const auto revision = Hash(std::string(archived ? "archived\n" : "active\n") + raw);
   Json projection{{"id", id}, {"name", metadata["name"]}, {"gameDirectory", game},
@@ -624,7 +631,7 @@ std::uint32_t CurrentPid()
 }
 // Null means proven absent. Failure to inspect a potentially live process is
 // an explicit failure rather than permission to delete another owner's data.
-Json Process(std::uint32_t pid)
+Json Process(std::uint32_t pid, std::string_view stage)
 {
 #if _WIN32
   const auto handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
@@ -643,14 +650,21 @@ Json Process(std::uint32_t pid)
   return {{"processId", pid}, {"started", std::to_string(start)}, {"executable", Utf8(fs::path(path))}};
 #else
   struct proc_bsdinfo info{};
-  if (proc_pidinfo(static_cast<int>(pid), PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) {
-    if (kill(static_cast<pid_t>(pid), 0) < 0 && errno == ESRCH) return nullptr;
-    Fail("process_unobservable", "A session process could not be inspected safely.");
+  ProcessInspectionDiagnostic evidence;
+  evidence.stage = stage; evidence.process_id = pid; evidence.expected_info_bytes = sizeof(info);
+  evidence.proc_pidinfo = detail::CaptureProcessCall([&] {
+    return proc_pidinfo(static_cast<int>(pid), PROC_PIDTBSDINFO, 0, &info, sizeof(info));
+  });
+  if (evidence.proc_pidinfo.result != sizeof(info)) {
+    evidence.kill = detail::CaptureProcessCall([&] { return kill(static_cast<pid_t>(pid), 0); });
+    if (evidence.kill->result < 0 && evidence.kill->error == ESRCH) return nullptr;
+    throw CatalogError("process_unobservable", "A session process could not be inspected safely.", std::move(evidence));
   }
   if (info.pbi_status == SZOMB) return nullptr;
   char path[PROC_PIDPATHINFO_MAXSIZE]{};
-  if (proc_pidpath(static_cast<int>(pid), path, sizeof(path)) <= 0)
-    Fail("process_unobservable", "A session executable path could not be inspected safely.");
+  evidence.proc_pidpath = detail::CaptureProcessCall([&] { return proc_pidpath(static_cast<int>(pid), path, sizeof(path)); });
+  if (evidence.proc_pidpath->result <= 0)
+    throw CatalogError("process_unobservable", "A session executable path could not be inspected safely.", std::move(evidence));
   return {{"processId", pid}, {"started", std::to_string(info.pbi_start_tvsec) + ":" + std::to_string(info.pbi_start_tvusec)},
           {"executable", path}};
 #endif
@@ -661,7 +675,7 @@ bool Same(const Json& lhs, const Json& rhs)
       && lhs.value("started", std::string{}) == rhs.value("started", std::string{})
       && lhs.value("executable", std::string{}) == rhs.value("executable", std::string{});
 }
-Json Receipt(const fs::path& root, std::string_view id)
+Json Receipt(const fs::path& root, std::string_view id, std::string_view stage)
 {
   const auto path = root / "sessions" / (std::string(id) + ".json");
   if (!fs::exists(path)) return nullptr;
@@ -679,7 +693,7 @@ Json Receipt(const fs::path& root, std::string_view id)
       || receipt["started"].get<std::string>().empty()
       || !Path(receipt["executable"].get<std::string>()).is_absolute())
     Fail("invalid_session", "Session identity or phase is outside its supported range: " + Utf8(path));
-  const auto current = Process(receipt["processId"].get<std::uint32_t>());
+  const auto current = Process(receipt["processId"].get<std::uint32_t>(), stage);
   return Same(receipt, current) ? receipt : Json(nullptr);
 }
 void Publish(const fs::path& root, std::string_view id, Json identity, std::string_view phase,
@@ -690,7 +704,7 @@ void Publish(const fs::path& root, std::string_view id, Json identity, std::stri
   Atomic(root / "sessions" / (std::string(id) + ".json"), identity.dump(2) + "\n");
 }
 #if __APPLE__
-bool MacBrowserActive(const fs::path& root, std::string_view id)
+bool MacBrowserActive(const fs::path& root, std::string_view id, std::string_view stage)
 {
   const auto prefix = "browser-" + std::string(id) + "-";
   for (const auto& file : fs::directory_iterator(root / ".locks")) {
@@ -708,7 +722,7 @@ bool MacBrowserActive(const fs::path& root, std::string_view id)
         || file.path().filename() != prefix + std::to_string(value) + ".json")
       Fail("invalid_browser_session", "The browser process group record is malformed.");
     const auto pid = static_cast<std::uint32_t>(value);
-    if (Same(record, Process(pid))) return true;
+    if (Same(record, Process(pid, stage))) return true;
     // The leader can exit while helpers still use its profile. A reused group
     // is conservatively busy; no process is killed on this observation path.
     errno = 0;
@@ -729,15 +743,16 @@ bool MacBrowserActive(const fs::path& root, std::string_view id)
   return false;
 }
 #endif
-void Inactive(const fs::path& root, std::string_view id)
+void Inactive(const fs::path& root, std::string_view id, std::string_view receipt_stage,
+              std::string_view browser_stage)
 {
   // Caller already owns the writer lock. Only a not-yet-admitted live child
   // can own admission without that lock; released runtime receipts are stale.
-  const auto receipt = Receipt(root, id);
+  const auto receipt = Receipt(root, id, receipt_stage);
   if (!receipt.is_null() && receipt["phase"] == "pending")
     Fail("profile_running", "Wait for this profile's pending launch before changing its directory state.");
 #if __APPLE__
-  if (MacBrowserActive(root, id))
+  if (MacBrowserActive(root, id, browser_stage))
     Fail("browser_running", "Quit this profile's isolated browser before changing its directory state or relaunching.");
 #endif
 }
@@ -749,7 +764,7 @@ Json Sessions(const fs::path& root)
     if (item.path().extension() != ".json") continue;
     try {
       ValidateId(id);
-      auto receipt = Receipt(root, id);
+      auto receipt = Receipt(root, id, "sessions.receipt");
       if (receipt.is_null()) continue;
       // Pending admission is protected by the live exact child identity. A
       // claimed active runtime additionally needs its lifetime writer lock.
@@ -760,7 +775,10 @@ Json Sessions(const fs::path& root)
       receipt["readiness"] = receipt["phase"] == "ready" ? "ready" : "initializing";
       sessions.push_back(receipt);
     } catch (const std::exception& error) {
-      issues.push_back({{"id", id}, {"message", error.what()}});
+      const auto* typed = dynamic_cast<const CatalogError*>(&error);
+      auto issue = typed ? detail::CatalogErrorJson(*typed) : Json{{"message", error.what()}};
+      issue["id"] = id;
+      issues.push_back(std::move(issue));
     }
   }
   return {{"apiVersion", 1}, {"ok", true}, {"sessions", sessions}, {"issues", issues}};
@@ -814,7 +832,7 @@ Json LaunchOrdinary(const fs::path& root, const Json& request)
     Fail("launch_failed", "Windows could not start the selected game executable.");
   Json identity;
   try {
-    identity = Process(process.dwProcessId);
+    identity = Process(process.dwProcessId, "launch-ordinary.child");
     if (identity.is_null()) Fail("game_exited", "The ordinary game process exited during startup.");
     if (ResumeThread(process.hThread) == static_cast<DWORD>(-1))
       Fail("launch_failed", "Windows could not resume the selected game.");
@@ -850,6 +868,7 @@ Json Launch(const fs::path& root, const Json& request)
 {
   const auto browser = BrowserOptions(request);
   Json identity, profile;
+  std::string label_warning;
   std::unique_ptr<InstallationLease> installation;
   {
     Lock catalog(root / ".locks" / "catalog.lock", false, true);
@@ -865,7 +884,8 @@ Json Launch(const fs::path& root, const Json& request)
     if (root != CatalogRoot(DefaultCatalogRoot()))
       Fail("launch_root_unsupported", "This runtime launches profiles only from the OS-user catalog.");
     Lock admission(root / ".locks" / (id + ".lock"), false);
-    Inactive(root, id);
+    Inactive(root, id, "launch.preflight.receipt", "launch.preflight.browser");
+    label_warning = UpdateProfileLabel(entry.directory, id, entry.metadata.at("name").get<std::string>()).warning;
 #if _WIN32
     const auto executable = fs::canonical(game / "prime.exe");
     Plain(executable, false); Plain(game / "version.dll", false);
@@ -893,7 +913,7 @@ Json Launch(const fs::path& root, const Json& request)
                         CREATE_SUSPENDED, nullptr, game.c_str(), &startup, &process))
       Fail("launch_failed", "Windows could not start the selected game executable.");
     try {
-      identity = Process(process.dwProcessId);
+      identity = Process(process.dwProcessId, "launch.suspended-child");
       Publish(root, id, identity, "pending");
       // The child's early admission waits for catalog publication to finish.
       if (ResumeThread(process.hThread) == static_cast<DWORD>(-1))
@@ -923,7 +943,7 @@ Json Launch(const fs::path& root, const Json& request)
     if (fs::exists(fs::symlink_status(log))) Plain(log, false);
     const auto child = detail::SpawnMacProfileSuspended(executable, runtime, id, log, browser);
     try {
-      identity = Process(static_cast<std::uint32_t>(child));
+      identity = Process(static_cast<std::uint32_t>(child), "launch.suspended-child");
       if (identity.is_null()) Fail("game_exited", "The Mac game exited during startup.");
       Publish(root, id, identity, "pending");
       if (kill(child, SIGCONT) != 0) Fail("launch_failed", "Could not resume the selected Mac game.");
@@ -936,31 +956,34 @@ Json Launch(const fs::path& root, const Json& request)
   const auto id = request.at("id").get<std::string>();
   const auto deadline = Clock::now() + std::chrono::seconds(60);
   std::string code = "readiness_timeout", message = "The game started but did not confirm profile isolation. It may still be running; inspect sessions before retrying.";
+  std::optional<ProcessInspectionDiagnostic> diagnostic;
   while (Clock::now() < deadline) {
     try {
       Lock catalog(root / ".locks" / "catalog.lock", false, true);
-      auto receipt = Receipt(root, id);
+      auto receipt = Receipt(root, id, "launch.readiness.receipt");
       if (Same(receipt, identity) && receipt["phase"] == "ready") {
         try { Lock probe(root / ".locks" / (id + ".lock"), false); }
         catch (const CatalogError& error) {
           if (error.Code() != "busy") throw;
-          return {{"apiVersion", 1}, {"ok", true}, {"processId", identity["processId"]},
-                  {"readiness", "ready"}, {"profile", Load(root, id, false).public_data}};
+          return WithLabelWarning({{"apiVersion", 1}, {"ok", true}, {"processId", identity["processId"]},
+                  {"readiness", "ready"}, {"profile", Load(root, id, false).public_data}}, label_warning);
         }
       }
       if (Same(receipt, identity) && receipt["phase"] == "failed") {
         code = "isolation_failed"; message = receipt.value("reason", "Profile isolation failed."); break;
       }
-      if (!Same(Process(identity["processId"].get<std::uint32_t>()), identity)) {
+      if (!Same(Process(identity["processId"].get<std::uint32_t>(), "launch.readiness.child"), identity)) {
         code = "game_exited"; message = "The game exited before profile isolation was ready."; break;
       }
     } catch (const CatalogError& error) {
-      if (error.Code() != "busy") { code = error.Code(); message = error.what(); break; }
+      if (error.Code() != "busy") {
+        code = error.Code(); message = error.what(); diagnostic = error.ProcessDiagnostic(); break;
+      }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
-  return {{"apiVersion", 1}, {"ok", false}, {"processId", identity["processId"]},
-          {"error", {{"code", code}, {"message", message}}}};
+  return WithLabelWarning({{"apiVersion", 1}, {"ok", false}, {"processId", identity["processId"]},
+          {"error", detail::CatalogErrorJson(CatalogError(code, message, std::move(diagnostic)))}}, label_warning);
 }
 } // namespace
 
@@ -1070,7 +1093,7 @@ const std::string& InstallationLease::Key() const { return impl_->key; }
 const std::string& InstallationLease::PhysicalIdentity() const { return impl_->physical_identity; }
 bool InstallationLease::Owns() const noexcept { return impl_ && impl_->access.Owns(); }
 struct SessionLease::Impl {
-  fs::path root, directory; std::string id; Lock writer; Json identity;
+  fs::path root, directory; std::string id, display_name; Lock writer; Json identity;
   std::unique_ptr<InstallationLease> installation;
   bool initialized = false;
 };
@@ -1080,8 +1103,9 @@ SessionLease::SessionLease(const fs::path& requested, std::string_view id) : imp
   Lock catalog(impl_->root / ".locks" / "catalog.lock", false, true);
   const auto entry = Load(impl_->root, id, false);
   Isolated(entry.metadata);
+  impl_->display_name = entry.metadata.at("name").get<std::string>();
   impl_->directory = entry.directory; impl_->initialized = entry.metadata["preferencesInitialized"];
-  impl_->identity = Process(CurrentPid());
+  impl_->identity = Process(CurrentPid(), "session.acquire.self");
   impl_->installation = std::make_unique<InstallationLease>(impl_->root,
       Path(impl_->identity.at("executable").get<std::string>()).parent_path(), false);
 #if _WIN32
@@ -1089,7 +1113,7 @@ SessionLease::SessionLease(const fs::path& requested, std::string_view id) : imp
   if (CompareStringOrdinal(executable.filename().c_str(), -1, L"prime.exe", -1, TRUE) == CSTR_EQUAL)
     InstallationReady(impl_->root, executable.parent_path());
 #endif
-  const auto pending = Receipt(impl_->root, id);
+  const auto pending = Receipt(impl_->root, id, "session.acquire.pending");
   if (!pending.is_null() && pending["phase"] == "pending" && !Same(pending, impl_->identity))
     Fail("profile_running", "This profile already belongs to another live game session.");
   impl_->writer = Lock(impl_->root / ".locks" / (std::string(id) + ".lock"), false);
@@ -1101,6 +1125,7 @@ SessionLease& SessionLease::operator=(SessionLease&&) noexcept = default;
 const fs::path& SessionLease::Root() const { return impl_->root; }
 const fs::path& SessionLease::Directory() const { return impl_->directory; }
 const std::string& SessionLease::Id() const { return impl_->id; }
+const std::string& SessionLease::DisplayName() const { return impl_->display_name; }
 bool SessionLease::Owns() const noexcept { return impl_ && impl_->writer.Owns(); }
 bool SessionLease::PreferencesInitialized() const { return impl_->initialized; }
 void SessionLease::MarkReady()
@@ -1147,7 +1172,7 @@ void BrowserLease::MarkBrowserStarted(std::uint32_t process_id)
   if (!process_id || process_id > std::numeric_limits<std::int32_t>::max()
       || getpgid(static_cast<pid_t>(process_id)) != static_cast<pid_t>(process_id))
     Fail("invalid_browser_session", "The stopped browser must own its process group.");
-  auto identity = Process(process_id);
+  auto identity = Process(process_id, "browser.admit.child");
   if (identity.is_null()) Fail("browser_exited", "The browser exited before admission.");
   identity["apiVersion"] = 1; identity["id"] = impl_->id;
   Atomic(impl_->root / ".locks" / ("browser-" + impl_->id + "-" + std::to_string(process_id) + ".json"), identity.dump(2) + "\n");
@@ -1272,8 +1297,9 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
         if (!cleanup) detail::EraseProtectedPrefsIdentity(id);
         throw;
       }
-      return Json{{"apiVersion",1},{"ok",true},{"profile",Load(root,id,false).public_data},
-                  {"revision",Discover(root,false,api_version)["revision"]}}.dump();
+      const auto label = UpdateProfileLabel(root / "profiles" / id, id, name);
+      return WithLabelWarning({{"apiVersion",1},{"ok",true},{"profile",Load(root,id,false).public_data},
+                  {"revision",Discover(root,false,api_version)["revision"]}}, label.warning).dump();
 #else
       Fail("platform_unavailable", "Windows user import is available on Windows. macOS user import is not implemented yet.");
 #endif
@@ -1324,8 +1350,9 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
       if (!preferred.empty()) metadata["preferredInstallationId"]=preferred;
       Atomic(staging / "metadata.json",metadata.dump(2) + "\n");
       fs::rename(staging, root / "profiles" / id);
-      return Json{{"apiVersion", 1}, {"ok", true}, {"profile", Load(root, id, false).public_data},
-                  {"revision", Discover(root, false, api_version)["revision"]}}.dump();
+      const auto label = UpdateProfileLabel(root / "profiles" / id, id, name);
+      return WithLabelWarning({{"apiVersion", 1}, {"ok", true}, {"profile", Load(root, id, false).public_data},
+                  {"revision", Discover(root, false, api_version)["revision"]}}, label.warning).dump();
     }
     const auto id = request.at("id").get<std::string>(); ValidateId(id);
     const bool from_archive = operation == "restore" || archived;
@@ -1338,7 +1365,12 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
     if (WindowsUser(entry.metadata) && request.contains("name"))
       Fail("profile_kind", "The built-in Windows setup keeps its Default name.");
     Revision(request, entry, root, from_archive);
+    if (operation == "label") {
+      const auto label = UpdateProfileLabel(entry.directory, id, entry.metadata.at("name").get<std::string>());
+      return WithLabelWarning({{"apiVersion", 1}, {"ok", true}, {"profile", entry.public_data}}, label.warning).dump();
+    }
     if (operation == "rename" || operation == "edit") {
+      const auto previous_name = entry.metadata.at("name").get<std::string>();
       if (request.contains("name")) entry.metadata["name"] = Name(request.at("name").get<std::string>());
       if (request.contains("preferredInstallationId")) {
         if (api_version != 2) Fail("api_version", "Preferred installation registration requires typed catalog API version 2.");
@@ -1359,14 +1391,16 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
         entry.metadata["gameDirectory"] = Game(request.at("gameDirectory").get<std::string>());
       }
       Atomic(entry.directory / "metadata.json", entry.metadata.dump(2) + "\n");
-      return Json{{"apiVersion", 1}, {"ok", true}, {"profile", Load(root, id, from_archive).public_data},
-                  {"revision", Discover(root, from_archive, api_version)["revision"]}}.dump();
+      const auto warning = WindowsUser(entry.metadata) ? std::string{}
+          : UpdateProfileLabel(entry.directory, id, entry.metadata.at("name").get<std::string>(), previous_name).warning;
+      return WithLabelWarning({{"apiVersion", 1}, {"ok", true}, {"profile", Load(root, id, from_archive).public_data},
+                  {"revision", Discover(root, from_archive, api_version)["revision"]}}, warning).dump();
     }
     if (operation != "archive" && operation != "restore" && operation != "delete")
       Fail("unknown_operation", "Unknown catalog operation: " + operation);
     Lock writer(root / ".locks" / (id + ".lock"), false);
     Lock data(root / ".locks" / (id + ".data.lock"), false);
-    Inactive(root, id);
+    Inactive(root, id, "lifecycle.preflight.receipt", "lifecycle.preflight.browser");
     if (operation == "delete") {
       if (!archived || !request.value("permanent", false))
         Fail("confirmation_required", "Permanent deletion requires an archived profile and explicit permanent confirmation.");
@@ -1382,10 +1416,12 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
     const auto destination = root / (operation == "archive" ? "archives" : "profiles") / id;
     if (fs::exists(destination)) Fail("destination_exists", "The destination already contains this profile ID.");
     fs::rename(entry.directory, destination);
-    return Json{{"apiVersion", 1}, {"ok", true}, {"profile", Load(root, id, operation == "archive").public_data},
-                {"revision", Discover(root, operation == "archive", api_version)["revision"]}}.dump();
+    const auto warning = operation == "restore"
+        ? UpdateProfileLabel(destination, id, entry.metadata.at("name").get<std::string>()).warning : std::string{};
+    return WithLabelWarning({{"apiVersion", 1}, {"ok", true}, {"profile", Load(root, id, operation == "archive").public_data},
+                {"revision", Discover(root, operation == "archive", api_version)["revision"]}}, warning).dump();
   } catch (const CatalogError& error) {
-    return Json{{"apiVersion", 1}, {"ok", false}, {"error", {{"code", error.Code()}, {"message", error.what()}}}}.dump();
+    return Json{{"apiVersion", 1}, {"ok", false}, {"error", detail::CatalogErrorJson(error)}}.dump();
   } catch (const std::exception& error) {
     return Json{{"apiVersion", 1}, {"ok", false}, {"error", {{"code", "operation_failed"}, {"message", error.what()}}}}.dump();
   }

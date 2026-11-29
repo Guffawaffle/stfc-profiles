@@ -22,6 +22,9 @@ public:
   const std::filesystem::path& Root() const;
   const std::filesystem::path& Directory() const;
   const std::string& Id() const;
+  // Advisory display label captured from validated metadata at admission; not
+  // an authenticated game-account identity or a mutable selection input.
+  const std::string& DisplayName() const;
   bool Owns() const noexcept;
   bool PreferencesInitialized() const;
   void MarkReady();

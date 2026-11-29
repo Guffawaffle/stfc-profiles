@@ -154,6 +154,19 @@ travel with the directory. Named sessions and Bridge Settings use profile-owned
 `config.toml`, `runtime.toml` and logs; configuration data leases block directory
 moves while reading or saving.
 
+Each isolated directory may also contain an advisory `Profile - <name>.txt`
+label. It is readable presentation data, never a profile selector, authenticated
+account identity or catalog authority. Unsafe/long names use a deterministic safe
+filename. Create, rename/edit, restore and coordinated launch update the label;
+the explicit revision-bound `label` operation reconciles an existing active or
+archived profile without changing metadata or its revision. CLI:
+`label --profile ID [--expected-revision REVISION] [--archived]`. List and paths
+remain read-only. A label conflict/failure returns optional `labelWarning` while
+the successful catalog operation remains successful; foreign files are not
+overwritten. Default's metadata-only descriptor does not receive an isolated
+label. Stale label cleanup accepts only a proven Profiles-owned marker for the
+same immutable ID and the explicitly supplied previous display name.
+
 Windows preference encryption remains bound to the OS user through DPAPI.
 Preserving an ID keeps identity intact; it does not make encrypted account data
 portable to arbitrary OS users. Backup and restore preserve the ID and complete
@@ -183,6 +196,19 @@ concurrently; two sessions must never write the same profile. The catalog record
 metadata, not a persistent `running` flag. Sessions are discovered from live
 runtime evidence with process identity and readiness, rather than a stored PID
 being accepted as ownership by itself.
+
+macOS process-inspection failures retain the concise `error.code` and
+`error.message`, adding optional `error.diagnostics` (also on `sessions.issues`).
+Schema 1 contains `platform: macos`, the static observation `stage`, `processId`,
+and `procPidinfo` with numeric `result`, `errno` and `expectedBytes`. Optional
+`kill` and `procPidpath` objects each hold numeric `result` and `errno`; omission
+means the API was not called. Each errno is captured immediately at its call,
+after clearing stale errno. Stages distinguish preflight game/browser records,
+the still-suspended owned child, readiness observations, runtime admission and
+browser admission. This evidence contains no executable path, command arguments,
+account data or browser URL. It does not weaken unknown-process rejection or
+add retries. `SessionLease::DisplayName()` is an advisory snapshot of validated
+catalog metadata, not an authenticated game-account identity.
 
 Shared operations serialize conflicting metadata edits, detect stale updates
 and commit writes through durable temporary files and atomic replacement.
