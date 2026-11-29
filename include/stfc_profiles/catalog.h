@@ -19,6 +19,20 @@ struct ProcessInspectionDiagnostic {
   Call proc_pidinfo;
   std::optional<Call> kill;
   std::optional<Call> proc_pidpath;
+
+  // Early runtime failures may precede a coordinator response. Preserve the
+  // same numeric evidence in the host's existing startup log without JSON I/O.
+  std::string Description() const {
+    std::string text = "Process inspection v1 (macos): stage=" + stage
+        + " processId=" + std::to_string(process_id)
+        + " proc_pidinfo.result=" + std::to_string(proc_pidinfo.result)
+        + " errno=" + std::to_string(proc_pidinfo.error)
+        + " expectedBytes=" + std::to_string(expected_info_bytes);
+    if (kill) text += " kill.result=" + std::to_string(kill->result) + " errno=" + std::to_string(kill->error);
+    if (proc_pidpath) text += " proc_pidpath.result=" + std::to_string(proc_pidpath->result)
+        + " errno=" + std::to_string(proc_pidpath->error);
+    return text;
+  }
 };
 
 class CatalogError : public std::runtime_error {

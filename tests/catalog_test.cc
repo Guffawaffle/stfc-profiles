@@ -119,6 +119,12 @@ void ProcessDiagnosticsRetainTheOriginalObservation()
   Check(detail::CatalogErrorJson(failure)==expected,"later calls overwrote process inspection evidence");
   CatalogError copied=failure;CatalogError moved=std::move(copied);
   Check(detail::CatalogErrorJson(moved)==expected,"exception transfer discarded process diagnostics");
+  const auto early=moved.ProcessDiagnostic()->Description();
+  Check(early.find("stage=launch.suspended-child processId=123")!=std::string::npos
+      && early.find("proc_pidinfo.result=0 errno="+std::to_string(EACCES))!=std::string::npos
+      && early.find("kill.result=0 errno=0")!=std::string::npos
+      && early.find("proc_pidpath")==std::string::npos,
+      "early startup text lost its original numeric observations or invented an unattempted call");
   observed.kill=detail::CaptureProcessCall([] { errno=EPERM;return -1; });
   Check(detail::CatalogErrorJson(CatalogError("process_unobservable",failure.what(),observed))
       .at("diagnostics").at("kill")==Json{{"result",-1},{"errno",EPERM}},
@@ -134,6 +140,10 @@ void ProcessDiagnosticsRetainTheOriginalObservation()
       && path.at("procPidinfo")==Json{{"result",136},{"errno",0},{"expectedBytes",136}}
       && path.at("procPidpath")==Json{{"result",-1},{"errno",ENOENT}},
       "path failure lost its stage or original syscall observations");
+  const auto path_text=observed.Description();
+  Check(path_text.find("proc_pidpath.result=-1 errno="+std::to_string(ENOENT))!=std::string::npos
+      && path_text.find("kill.result")==std::string::npos,
+      "early startup path text lost the captured error or invented a liveness call");
 }
 void LabelsAreExplicitAndAdvisory()
 {
