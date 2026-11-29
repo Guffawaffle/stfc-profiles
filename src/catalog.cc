@@ -1,4 +1,5 @@
 #include "stfc_profiles/catalog.h"
+#include "stfc_profiles/browser_launch.h"
 #include "stfc_profiles/session.h"
 #include "stfc_profiles/installation.h"
 #include "stfc_profiles/identity.h"
@@ -103,6 +104,13 @@ void Plain(const fs::path& path, bool directory)
   if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
     Fail("invalid_path", "Profile storage must not use a reparse point: " + Utf8(path));
 #endif
+}
+bool FinderMetadata(const fs::path& path)
+{
+  if (path.filename() != ".DS_Store") return false;
+  // Finder adds this file when a folder is browsed. Links, directories and unobservable entries remain issues.
+  try { Plain(path, false); return true; }
+  catch (const CatalogError&) { return false; }
 }
 #if _WIN32
 fs::path WindowsPathName(const fs::path& path)
@@ -387,7 +395,7 @@ InstallationEntry RegisteredInstallation(const fs::path& root, std::string_view 
   const auto game = Path(metadata.at("gameDirectory").get<std::string>());
   if (!game.is_absolute()) Fail("invalid_metadata", "Registered installation paths must be absolute.");
   for (const auto& item:fs::directory_iterator(directory))
-    if (item.path().filename() != "metadata.json")
+    if (item.path().filename() != "metadata.json" && !FinderMetadata(item.path()))
       Fail("interrupted_write", "Installation metadata has an interrupted or unknown file. Inspect it before continuing.");
   std::string state = "unknown", message;
   bool identity_verified = false;
@@ -413,7 +421,8 @@ InstallationEntry RegisteredInstallation(const fs::path& root, std::string_view 
 Json InstallationRegistrations(const fs::path& root)
 {
   Json installations=Json::array(), issues=Json::array(); std::vector<fs::path> paths;
-  for (const auto& item:fs::directory_iterator(root / "installations")) paths.push_back(item.path());
+  for (const auto& item:fs::directory_iterator(root / "installations"))
+    if (!FinderMetadata(item.path())) paths.push_back(item.path());
   std::sort(paths.begin(),paths.end()); std::string digest; std::set<std::string> identities;
   for (const auto& path:paths) {
     const auto id=Utf8(path.filename());
@@ -437,6 +446,7 @@ Json RegisterInstallation(const fs::path& root, const Json& request)
   ValidateInstallationImage(observed.directory);
   std::unique_ptr<InstallationEntry> existing;
   for (const auto& item:fs::directory_iterator(root / "installations")) {
+    if (FinderMetadata(item.path())) continue;
     const auto entry=RegisteredInstallation(root,Utf8(item.path().filename()));
     if (entry.metadata.at("physicalIdentity").get<std::string>() != observed.identity) continue;
     if (existing) Fail("duplicate_installation", "More than one registration identifies this physical installation.");
@@ -500,7 +510,8 @@ Entry Load(const fs::path& root, std::string_view id, bool archived)
           && property.key() != "ownerUserId" && property.key() != "gameDirectory" && property.key() != "preferredInstallationId")
         Fail("invalid_metadata", "Default metadata must not contain isolated preference or lifecycle fields.");
     for (const auto& file : fs::directory_iterator(directory))
-      if (file.path().filename() != "metadata.json" && !file.path().filename().string().starts_with(".write-"))
+      if (file.path().filename() != "metadata.json" && !file.path().filename().string().starts_with(".write-")
+          && !FinderMetadata(file.path()))
         Fail("invalid_metadata", "Default contains descriptor metadata only; external Windows setup data must stay outside it.");
   } else if (metadata["schemaVersion"] != 1 || metadata.contains("kind")
       || !metadata.contains("preferencesInitialized") || !metadata["preferencesInitialized"].is_boolean())
@@ -541,7 +552,7 @@ Json Discover(const fs::path& root, bool archived, int api_version = 2)
   Json profiles = Json::array(), issues = Json::array();
   std::vector<fs::path> paths;
   for (const auto& item : fs::directory_iterator(root / (archived ? "archives" : "profiles")))
-    paths.push_back(item.path());
+    if (!FinderMetadata(item.path())) paths.push_back(item.path());
   std::sort(paths.begin(), paths.end());
   std::string digest;
   for (const auto& path : paths) {
@@ -567,12 +578,14 @@ Entry DefaultEntry(const fs::path& root, bool ensure)
   // Invalid or interrupted entries must be inspected before a second built-in
   // identity could be published. Directory names remain the ID authority.
   for (const auto& item : fs::directory_iterator(root / "profiles")) {
+    if (FinderMetadata(item.path())) continue;
     const auto entry = Load(root, Utf8(item.path().filename()), false);
     if (!WindowsUser(entry.metadata)) continue;
     if (selected) Fail("duplicate_default", "More than one Windows setup descriptor exists. Inspect the catalog before continuing.");
     selected = std::make_unique<Entry>(entry);
   }
   for (const auto& item : fs::directory_iterator(root / "archives")) {
+    if (FinderMetadata(item.path())) continue;
     (void)Load(root, Utf8(item.path().filename()), true);
   }
   if (selected) return *selected;
@@ -819,8 +832,23 @@ Json LaunchOrdinary(const fs::path& root, const Json& request)
   Fail("platform_unavailable", "Windows setup ordinary launch is available on Windows only.");
 #endif
 }
+std::optional<BrowserLaunchOptions> BrowserOptions(const Json& request)
+{
+  std::optional<std::string_view> browser, mode;
+  if (request.contains("browser")) {
+    if (!request.at("browser").is_string()) Fail("invalid_request", "browser must be chrome or edge.");
+    browser = request.at("browser").get_ref<const std::string&>();
+  }
+  if (request.contains("browserMode")) {
+    if (!request.at("browserMode").is_string()) Fail("invalid_request", "browserMode must be isolated or incognito-test.");
+    mode = request.at("browserMode").get_ref<const std::string&>();
+  }
+  try { return ParseBrowserLaunchOptions(browser, mode); }
+  catch (const std::invalid_argument& error) { Fail("invalid_request", error.what()); }
+}
 Json Launch(const fs::path& root, const Json& request)
 {
+  const auto browser = BrowserOptions(request);
   Json identity, profile;
   std::unique_ptr<InstallationLease> installation;
   {
@@ -885,13 +913,15 @@ Json Launch(const fs::path& root, const Json& request)
     const auto runtime = fs::canonical(supplied);
     if (!detail::HasMacLaunchContract(runtime))
       Fail("runtime_unavailable", "The runtime does not support explicit profiles on this Mac architecture.");
+    if (browser && !detail::HasMacBrowserContract(runtime))
+      Fail("runtime_unavailable", "The runtime does not support explicit sign-in browser choices. Install the matching launcher and runtime.");
     detail::CheckMacLoaderEntitlements(executable);
     const auto logs = entry.directory / "logs";
     if (!fs::exists(logs)) fs::create_directory(logs);
     Plain(logs, true);
     const auto log = logs / "Player.log";
     if (fs::exists(fs::symlink_status(log))) Plain(log, false);
-    const auto child = detail::SpawnMacProfileSuspended(executable, runtime, id, log);
+    const auto child = detail::SpawnMacProfileSuspended(executable, runtime, id, log, browser);
     try {
       identity = Process(static_cast<std::uint32_t>(child));
       if (identity.is_null()) Fail("game_exited", "The Mac game exited during startup.");
@@ -1136,6 +1166,13 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
       Fail("api_version", "The catalog request requires integer apiVersion 1 or 2.");
     const auto api_version = request["apiVersion"].get<int>();
     const auto operation = request.at("operation").get<std::string>();
+    if (request.contains("browser") || request.contains("browserMode")) {
+      if (operation != "launch") Fail("invalid_request", "Browser choices apply only to isolated profile launch.");
+      BrowserOptions(request);
+#if !__APPLE__
+      Fail("platform_unavailable", "Explicit sign-in browser choices are available on macOS only.");
+#endif
+    }
     if (operation == "catalog-location") {
       if (request.contains("root")) Fail("invalid_request", "Catalog location reports the OS-user root; omit root.");
       return Json{{"apiVersion", 1}, {"ok", true}, {"catalogRoot", Utf8(DefaultCatalogRoot())}}.dump();

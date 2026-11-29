@@ -36,7 +36,7 @@ struct CFReleaseOwner {
   ~CFReleaseOwner() { if (value) CFRelease(value); }
 };
 }
-bool HasMacLaunchContract(const std::filesystem::path& library)
+static bool HasMacContract(const std::filesystem::path& library, std::string_view section_name)
 {
   std::ifstream input(library, std::ios::binary | std::ios::ate);
   if (!input) return false;
@@ -82,7 +82,7 @@ bool HasMacLaunchContract(const std::filesystem::path& library)
         if (segment.nsects > (command.cmdsize - sizeof(segment)) / sizeof(section_64)) return false;
         for (std::uint32_t n = 0; n < segment.nsects; ++n) {
           const auto section = Read<section_64>(bytes, offset + sizeof(segment) + n * sizeof(section_64));
-          if (std::strncmp(section.sectname, "__stfc_profile", 16) != 0) continue;
+          if (std::strncmp(section.sectname, section_name.data(), sizeof(section.sectname)) != 0) continue;
           if (section.size != sizeof(std::uint32_t) || section.offset > size
               || section.size > size - section.offset) return false;
           return Read<std::uint32_t>(bytes, begin + section.offset) == 1;
@@ -93,6 +93,10 @@ bool HasMacLaunchContract(const std::filesystem::path& library)
   } catch (const CatalogError&) { return false; }
   return false;
 }
+bool HasMacLaunchContract(const std::filesystem::path& library)
+{ return HasMacContract(library, "__stfc_profile"); }
+bool HasMacBrowserContract(const std::filesystem::path& library)
+{ return HasMacContract(library, "__stfc_browser"); }
 void CheckMacLoaderEntitlements(const std::filesystem::path& executable)
 {
   const auto path = executable.string();
@@ -117,7 +121,8 @@ void CheckMacLoaderEntitlements(const std::filesystem::path& executable)
 }
 pid_t SpawnMacProfileSuspended(const std::filesystem::path& executable,
                               const std::filesystem::path& library, std::string_view id,
-                              const std::filesystem::path& log)
+                              const std::filesystem::path& log,
+                              std::optional<BrowserLaunchOptions> browser)
 {
   // A named launch has one injection owner. Do not inherit another runtime or
   // loader search path, and never ask LaunchServices to reuse a running game.
@@ -128,6 +133,10 @@ pid_t SpawnMacProfileSuspended(const std::filesystem::path& executable,
   std::vector<char*> env;
   for (auto& item : environment) env.push_back(item.data()); env.push_back(nullptr);
   std::vector<std::string> arguments{executable.string(), "-stfc-profile", std::string(id), "-logFile", log.string()};
+  if (browser) {
+    arguments.insert(arguments.end(), {"-stfc-profile-browser", std::string(BrowserAppToken(browser->app)),
+        "-stfc-profile-browser-mode", std::string(BrowserModeToken(browser->mode))});
+  }
   std::vector<char*> argv;
   for (auto& item : arguments) argv.push_back(item.data()); argv.push_back(nullptr);
   posix_spawnattr_t attributes;

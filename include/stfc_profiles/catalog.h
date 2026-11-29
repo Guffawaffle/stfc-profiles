@@ -29,6 +29,8 @@ std::filesystem::path DefaultCatalogRoot();
 // explicit installationId and revision-bound preferredInstallationId imports.
 // macOS launch additionally requires runtimeLibrary: an absolute profile-aware
 // dylib path. gameDirectory is the selected app's Contents/MacOS directory.
+// Optional macOS-only browser (chrome/edge) and browserMode (isolated or
+// incognito-test) are explicit launch inputs, never saved catalog selection.
 std::string ExecuteCatalogRequest(std::string_view request_utf8);
 
 } // namespace stfc::profiles

@@ -79,8 +79,37 @@ until the tree is empty. Catalog moves and deletion require both the stopped
 writer and exclusive browser-data admission.
 
 The Mac adapter requires the `stfc-profiles` CLI beside the runtime library for
-its internal browser guardian. The source uses a dedicated Chromium data folder
-and process group. Native build, Keychain sharing/consent, browser containment,
+its internal browser guardian. Explicit Mac launch choices use JSON `browser`
+(`chrome` or `edge`) and optional `browserMode` (`isolated`, the default, or
+`incognito-test`). Both omitted preserves the legacy Edge-first isolated path.
+The CLI uses `--browser` and `--browser-mode`; the coordinator passes the closed
+values as `-stfc-profile-browser` and `-stfc-profile-browser-mode` game arguments.
+The guardian reads those arguments and passes them to the helper, without an
+environment selector or a new account callback router. Explicit choices require
+both native uint32 capability sections `__stfc_profile=1` and `__stfc_browser=1`.
+An older runtime is refused before launch rather than silently ignoring a choice.
+
+Isolated mode uses only the selected Chrome or Edge app in `/Applications`,
+rejects a `UserDataDir` policy override and retains the existing browser lease
+and process-group protection. Explicit Chrome and Edge stores are separately
+named `browser-chrome/` and `browser-edge/`; the legacy `browser/` is untouched.
+The consumer resolves its default HTTPS app before launch and asks for an
+explicit supported alternative if needed. The helper never changes that choice.
+
+`incognito-test` is an opt-in experiment using `/usr/bin/open -n -a` with the
+selected fixed app and its private-window switch. It omits a custom data folder
+so Chromium may use its usual shared private session. The helper refuses a
+disabled, malformed or unreadable Chrome `IncognitoModeAvailability` or Edge
+`InPrivateModeAvailability` policy instead of risking an ordinary window. The
+helper takes no browser
+or data lease, publishes no owned browser group and never kills that tree.
+Its readiness byte means only that the opener exited successfully, not that a
+private window, an isolated session, a login or the intended account was verified.
+Game preference isolation and the game's original callback remain separate.
+Existing private windows, concurrent profile logins and return to the intended
+game require human verification; ordinary browser cookies are not test fixtures.
+
+Native build, Keychain sharing/consent, browser containment,
 callback behavior and crash/lifecycle qualification remain open; Windows build
 success is not Mac qualification.
 

@@ -28,10 +28,15 @@ Json Call(Json request) {
 int main(int argc, char** argv)
 {
   try {
-    if (argc == 5 && std::string_view(argv[1]) == "-stfc-profile" && std::string_view(argv[3]) == "-logFile") {
+    if (argc >= 5 && std::string_view(argv[1]) == "-stfc-profile" && std::string_view(argv[3]) == "-logFile") {
       Check(std::getenv("DYLD_INSERT_LIBRARIES") && !std::getenv("DYLD_LIBRARY_PATH"), "injection environment mismatch");
       Check(fs::current_path() == fs::canonical(argv[0]).parent_path(), "incorrect launch cwd");
-      if (std::string_view(argv[2]) == "00000000000000000000000000000000") return 0;
+      if (std::string_view(argv[2]) == "00000000000000000000000000000000") {
+        std::vector<std::string_view> arguments;for(int i=1;i<argc;++i) arguments.push_back(argv[i]);
+        if(const auto browser=ParseBrowserLaunchArguments(arguments))
+          std::ofstream(std::string(argv[4])+".browser")<<BrowserAppToken(browser->app)<<' '<<BrowserModeToken(browser->mode);
+        return 0;
+      }
       SessionLease lease(DefaultCatalogRoot(), argv[2]);
       ProfilePrefsStore prefs(DefaultCatalogRoot(), argv[2], ProfileOpenMode::New, lease);
       prefs.SetString(u"synthetic", u"no account data"); prefs.FinishNewProfile(); lease.MarkReady();
@@ -55,23 +60,58 @@ int main(int argc, char** argv)
           "isolated RuntimeApi regression failed");
     const auto library = fs::canonical(argv[1]);
     Check(detail::HasMacLaunchContract(library), "native runtime contract missing");
+    Check(detail::HasMacBrowserContract(library), "native browser-choice contract missing");
     Check(!detail::HasMacLaunchContract(fs::canonical(argv[0])), "executable was accepted as a dylib");
+    Check(!detail::HasMacBrowserContract(fs::canonical(argv[0])), "executable advertised a browser-choice runtime");
     char pattern[] = "/tmp/stfc-profiles-launch-XXXXXX";
     Check(mkdtemp(pattern), "fixture directory unavailable");
     const fs::path fixture = fs::canonical(pattern);
     struct Cleanup { fs::path path; ~Cleanup() { std::error_code error; fs::remove_all(path, error); } } cleanup{fixture};
     const auto policy_domain = CFSTR("dev.stfc-profiles.synthetic-browser-policy");
     struct PolicyCleanup { CFStringRef domain; ~PolicyCleanup() {
-      CFPreferencesSetAppValue(CFSTR("UserDataDir"), nullptr, domain); CFPreferencesAppSynchronize(domain);
+      for(const auto key:{CFSTR("UserDataDir"),CFSTR("IncognitoModeAvailability"),CFSTR("InPrivateModeAvailability")})
+        CFPreferencesSetAppValue(key, nullptr, domain);
+      CFPreferencesAppSynchronize(domain);
     } } policy_cleanup{policy_domain};
     Check(MacBrowserAllowsPrivateStore("dev.stfc-profiles.synthetic-browser-policy"), "unmanaged browser rejected");
     CFPreferencesSetAppValue(CFSTR("UserDataDir"), CFSTR("/synthetic/shared-browser"), policy_domain);
     CFPreferencesAppSynchronize(policy_domain);
     Check(!MacBrowserAllowsPrivateStore("dev.stfc-profiles.synthetic-browser-policy"), "browser storage override accepted");
     CFPreferencesSetAppValue(CFSTR("UserDataDir"), nullptr, policy_domain); CFPreferencesAppSynchronize(policy_domain);
+    for(const auto app:{BrowserApp::kChrome,BrowserApp::kEdge}) {
+      const auto key=app==BrowserApp::kChrome?CFSTR("IncognitoModeAvailability"):CFSTR("InPrivateModeAvailability");
+      CFPreferencesSetAppValue(key,nullptr,policy_domain);CFPreferencesAppSynchronize(policy_domain);
+      Check(MacBrowserAllowsPrivateWindow("dev.stfc-profiles.synthetic-browser-policy",app),"unmanaged private window rejected");
+      for(const int value:{0,1,2,-1,99}) {
+        const auto number=CFNumberCreate(nullptr,kCFNumberIntType,&value);
+        CFPreferencesSetAppValue(key,number,policy_domain);CFRelease(number);CFPreferencesAppSynchronize(policy_domain);
+        Check(MacBrowserAllowsPrivateWindow("dev.stfc-profiles.synthetic-browser-policy",app)==(value==0||value==2),
+              "private-window policy accepted disabled/unknown mode or rejected an allowed mode");
+      }
+      for(const auto malformed:{static_cast<CFPropertyListRef>(CFSTR("0")),static_cast<CFPropertyListRef>(kCFBooleanTrue)}) {
+        CFPreferencesSetAppValue(key,malformed,policy_domain);CFPreferencesAppSynchronize(policy_domain);
+        Check(!MacBrowserAllowsPrivateWindow("dev.stfc-profiles.synthetic-browser-policy",app),"malformed private-window policy was accepted");
+      }
+      const double fractional=0.5;const auto number=CFNumberCreate(nullptr,kCFNumberDoubleType,&fractional);
+      CFPreferencesSetAppValue(key,number,policy_domain);CFRelease(number);CFPreferencesAppSynchronize(policy_domain);
+      Check(!MacBrowserAllowsPrivateWindow("dev.stfc-profiles.synthetic-browser-policy",app),"floating-point private-window policy was accepted");
+      CFPreferencesSetAppValue(key,nullptr,policy_domain);CFPreferencesAppSynchronize(policy_domain);
+    }
+    std::ifstream fixture_input(library,std::ios::binary);
+    std::string legacy_bytes{std::istreambuf_iterator<char>(fixture_input),{}};
+    std::size_t section=0,removed=0;
+    while((section=legacy_bytes.find("__stfc_browser",section))!=std::string::npos) {
+      legacy_bytes.replace(section,14,"__stfc_removed");section+=14;++removed;
+    }
+    Check(removed>0,"browser capability section absent from fixture bytes");
+    const auto legacy=fixture/"legacy-contract.dylib";
+    std::ofstream(legacy,std::ios::binary).write(legacy_bytes.data(),legacy_bytes.size());
+    Check(detail::HasMacLaunchContract(legacy) && !detail::HasMacBrowserContract(legacy),
+          "legacy launch support was accepted as explicit browser-choice support");
     const auto truncated = fixture / "broken.dylib";
     std::ofstream(truncated) << "not Mach-O";
     Check(!detail::HasMacLaunchContract(truncated), "malformed runtime accepted");
+    Check(!detail::HasMacBrowserContract(truncated), "malformed runtime advertised browser choices");
     const auto marker = fixture / "injected.txt";
     setenv("STFC_PROFILES_TEST_INJECTION", marker.c_str(), 1);
     setenv("DYLD_LIBRARY_PATH", "/synthetic/untrusted", 1);
@@ -85,6 +125,17 @@ int main(int argc, char** argv)
     Check(kill(child, SIGCONT) == 0, "resume failed");
     int status = 0; Check(waitpid(child, &status, 0) == child, "child wait failed"); owned.pid = 0;
     Check(WIFEXITED(status) && WEXITSTATUS(status) == 0 && fs::exists(marker), "native injection/arguments failed");
+    for(const auto app:{BrowserApp::kChrome,BrowserApp::kEdge}) for(const auto mode:{BrowserMode::kIsolated,BrowserMode::kIncognitoTest}) {
+      const auto log=fixture/(std::string(BrowserAppToken(app))+"-"+std::string(BrowserModeToken(mode))+".log");
+      owned.pid=detail::SpawnMacProfileSuspended(fs::canonical(argv[0]),library,
+          "00000000000000000000000000000000",log,BrowserLaunchOptions{app,mode});
+      Check(kill(owned.pid,SIGCONT)==0,"explicit-browser child resume failed");
+      Check(waitpid(owned.pid,&status,0)==owned.pid,"explicit-browser child wait failed");owned.pid=0;
+      Check(WIFEXITED(status) && WEXITSTATUS(status)==0,"explicit browser flags were not accepted by the native child");
+      std::ifstream result(log.string()+".browser");const std::string received{std::istreambuf_iterator<char>(result),{}};
+      Check(received==std::string(BrowserAppToken(app))+" "+std::string(BrowserModeToken(mode)),
+            "native launch changed explicit browser or mode arguments");
+    }
     const auto browser_root = fixture / "browser-catalog";
     const auto browser_profile = Call({{"root", browser_root.string()}, {"operation", "create"}, {"name", "Synthetic browser"}}).at("profile");
     const auto browser_id = browser_profile.at("id").get<std::string>();

@@ -25,6 +25,8 @@ extern "C" __declspec(dllexport) const unsigned int STFCProfilesExplicitLaunchCo
 #include <unistd.h>
 extern "C" __attribute__((visibility("default"), used, section("__DATA,__stfc_profile")))
 const unsigned int STFCProfilesExplicitLaunchContractV1=1;
+extern "C" __attribute__((visibility("default"), used, section("__DATA,__stfc_browser")))
+const unsigned int STFCProfilesBrowserLaunchContractV1=1;
 #endif
 namespace {
 std::string requested_id;

@@ -27,7 +27,8 @@ canonical game executable; a preferred installation may be overridden explicitly
 The built-in **Default** represents the current Windows user's existing setup.
 It has `kind: windows-user`, one generated immutable ID per user catalog and a
 token-derived `ownerUserId` SID. Its active ID folder contains `metadata.json`
-only. Creating the descriptor never imports, decrypts, copies, initializes or
+as its only Profiles-owned file. An ordinary `.DS_Store` file may coexist with it.
+Creating the descriptor never imports, decrypts, copies, initializes or
 redirects PlayerPrefs, browser data or game settings. The descriptor's identity
 is fixed; the ordinary Windows user's live account preferences remain mutable.
 Default configuration belongs to the selected installation's existing TOML.
@@ -236,6 +237,31 @@ Shortcuts invoke the
 coordinator with an immutable ID and explicit or saved installation selection.
 Renaming a profile does not invalidate its shortcut. Native macOS launch input
 and protection follow the same identity/lifecycle contract and need qualification.
+
+### Mac sign-in browser selection
+
+Mac `launch` accepts `--browser chrome|edge` and optional
+`--browser-mode isolated|incognito-test` (JSON `browser` and `browserMode`). A mode
+without an explicit browser, an unknown value, another operation or Windows use
+is refused. These values belong to that launch, not shared catalog metadata or
+an environment selector. The consuming launcher can remember its UI choice and
+resolve the default HTTPS app, but must ask before using a supported alternative.
+Only the selected Chrome or Edge app under `/Applications` is eligible; the
+helper never silently switches apps. Explicit choices require a runtime with
+both `__stfc_profile=1` and `__stfc_browser=1` native capabilities before spawn.
+
+Normal `isolated` mode retains browser/data leases and process-group protection.
+Its explicit per-browser directories are `browser-chrome/` and `browser-edge/`,
+so existing `browser/` contents are preserved. Omitted browser options retain the
+legacy isolated path without migrating those contents.
+
+The explicit `incognito-test` exception tests the usual shared private browser
+session. It supplies no custom user-data directory and claims no browser/data
+lease or owned browser process group. Opener success is not private-window,
+cookie-isolation, login or callback verification. The game still holds its named
+preference/session protection; its original login URL and callback are unchanged.
+This experimental choice must remain visibly optional until native human tests
+establish its behavior with existing private windows and concurrent accounts.
 
 ## User import and elevation explanation
 

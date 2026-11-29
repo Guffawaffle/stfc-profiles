@@ -26,6 +26,9 @@ The profile-only tool and community mod are mutually exclusive distributions in
 one game installation. Both compile the same pinned library into their
 single bootstrap DLL. Installing capability does not activate a profile;
 ordinary launches retain ordinary state and named launches isolate or fail.
+The explicit Mac `incognito-test` experiment retains game preference isolation
+but uses the usual shared private browser session; it does not claim browser
+cookie isolation or ownership of the ordinary browser.
 
 The installation-marker selector, path-bound enrollment receipts and compatibility
 wrapper have been deleted. No migration or fallback implementation is retained.
@@ -52,6 +55,12 @@ pwsh -NoLogo -NoProfile -File .\scripts\Test.ps1 -CommunityModRoot D:/dev/stfc-m
 Adapter archive compilation does not qualify a game runtime. See
 [integration](docs/INTEGRATION.md) and [remaining work](docs/ROADMAP.md).
 macOS storage/loading qualification remains open.
+
+Mac launch can select Chrome or Edge with `--browser chrome|edge` and
+`--browser-mode isolated|incognito-test`. Isolated mode is the default and keeps
+separate browser data; the experimental mode only reports opener acceptance.
+See the [browser handoff contract](docs/INTEGRATION.md#browser-guardian-and-product-bootstrap)
+for capability requirements and the remaining native test boundaries.
 
 ## License and source
 

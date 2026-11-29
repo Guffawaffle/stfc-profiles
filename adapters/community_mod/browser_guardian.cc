@@ -1,5 +1,7 @@
 #include "stfc_profiles/community_mod_adapter.h"
+#include "stfc_profiles/browser_launch.h"
 #include "stfc_profiles/catalog.h"
+#include <spdlog/spdlog.h>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -11,6 +13,7 @@
 #include <ShlObj.h>
 #include <shellapi.h>
 #else
+#include <crt_externs.h>
 #include <dlfcn.h>
 #include <poll.h>
 #include <cerrno>
@@ -25,13 +28,13 @@ extern char** environ;
 
 namespace stfc::profiles::community_mod {
 namespace {
+#if _WIN32
 bool SafeUrl(std::u16string_view url)
 {
   return url.starts_with(u"https://") && url.size() <= 16384
       && url.find_first_of(u"\"\r\n\t ") == std::u16string_view::npos
       && url.find(u'\0') == std::u16string_view::npos;
 }
-#if _WIN32
 struct Handle {
   HANDLE value = nullptr;
   ~Handle() { if (value && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
@@ -145,8 +148,8 @@ void BrowserGuardian(std::wstring_view arguments)
 bool LaunchIsolatedBrowser(const std::filesystem::path& root, std::string_view id,
                            std::u16string_view url)
 {
-  if (!SafeUrl(url)) return false;
 #if _WIN32
+  if (!SafeUrl(url)) return false;
   HMODULE module=nullptr;
   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
        reinterpret_cast<LPCWSTR>(&LaunchIsolatedBrowser),&module)) return false;
@@ -173,8 +176,18 @@ bool LaunchIsolatedBrowser(const std::filesystem::path& root, std::string_view i
   HANDLE events[]{ready.value,guardian.value};
   return WaitForMultipleObjects(2,events,FALSE,15000)==WAIT_OBJECT_0;
 #else
+  if (!IsSafeBrowserUrl(url)) return false;
   // The macOS helper lives alongside either runtime product. It is an explicit
   // package dependency; absent helper fails instead of using a shared browser.
+  // Read only this game's explicit launch arguments. Never use an inherited
+  // environment variable or a mutable launcher preference for a live callback.
+  std::vector<std::string_view> process_arguments;
+  const auto count=*_NSGetArgc(); const auto process_argv=*_NSGetArgv();
+  for (int i=0;i<count;++i) process_arguments.emplace_back(process_argv[i]);
+  const auto browser=ParseBrowserLaunchArguments(process_arguments);
+  if (browser && browser->mode==BrowserMode::kIncognitoTest)
+    spdlog::info("[Profiles] Requesting experimental {} private sign-in; browser sessions may be shared",
+                 BrowserAppToken(browser->app));
   Dl_info image{};
   if (!dladdr(reinterpret_cast<const void*>(&LaunchIsolatedBrowser),&image) || !image.dli_fname) return false;
   const auto helper=std::filesystem::path(image.dli_fname).parent_path()/"stfc-profiles";
@@ -190,6 +203,8 @@ bool LaunchIsolatedBrowser(const std::filesystem::path& root, std::string_view i
   const auto root_text=root.string(),id_text=std::string(id),descriptor=std::to_string(signal_pipe[1]);
   std::vector<std::string> arguments{helper.string(),"--internal-browser","--root",root_text,"--profile",id_text,
                                       "--ready-fd",descriptor,"--url",address};
+  if (browser) arguments.insert(arguments.end(), {"--browser",std::string(BrowserAppToken(browser->app)),
+      "--browser-mode",std::string(BrowserModeToken(browser->mode))});
   std::vector<char*> argv;
   for (auto& arg:arguments) argv.push_back(arg.data());
   argv.push_back(nullptr);
@@ -209,6 +224,8 @@ bool LaunchIsolatedBrowser(const std::filesystem::path& root, std::string_view i
   char response=0;
   const bool accepted=ready && read(signal_pipe[0],&response,1)==1 && response=='R';
   close(signal_pipe[0]);
+  if (browser && browser->mode==BrowserMode::kIncognitoTest)
+    spdlog::info("[Profiles] Experimental private browser opener {}", accepted ? "accepted" : "failed");
   return accepted;
 #endif
 }

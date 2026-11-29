@@ -1,4 +1,5 @@
 #include "stfc_profiles/catalog.h"
+#include "stfc_profiles/browser_launch.h"
 #include "stfc_profiles/session.h"
 #include "stfc_profiles/user_import.h"
 #include "stfc_profiles/macos_browser_policy.h"
@@ -49,7 +50,8 @@ Arguments Parse(const std::vector<std::string>& input)
     if (argument=="--permanent") { result.permanent=true; continue; }
     if (argument=="--profile" || argument=="--game" || argument=="--game-dir" || argument=="--root"
         || argument=="--output" || argument=="--expected-revision" || argument=="--expected-version"
-        || argument=="--url" || argument=="--ready-fd" || argument=="--user" || argument=="--installation" || argument=="--runtime") {
+        || argument=="--url" || argument=="--ready-fd" || argument=="--user" || argument=="--installation" || argument=="--runtime"
+        || argument=="--browser" || argument=="--browser-mode") {
       if (i+1==input.size() || input[i+1].starts_with("--"))
         throw std::runtime_error(argument+" requires a separate value");
       if (!result.values.emplace(argument=="--game-dir"?"--game":argument,input[++i]).second)
@@ -138,6 +140,8 @@ void Help()
            <<"stfc-profiles edit --profile ID [--game PATH]\n"
            <<"stfc-profiles launch --profile ID [--game PATH]\n"
            <<"  macOS: --game is the app's Contents/MacOS directory; --runtime is the bundled dylib.\n"
+           <<"  macOS sign-in: --browser chrome|edge [--browser-mode isolated|incognito-test].\n"
+           <<"  incognito-test uses the usual shared private browser session; isolation is not claimed.\n"
            <<"stfc-profiles sessions\n"
            <<"stfc-profiles location\n"
            <<"stfc-profiles archive --profile ID\n"
@@ -217,30 +221,72 @@ Json Shortcut(const Arguments& args,const Json& profile)
 #else
 int InternalBrowser(const Arguments& args)
 {
+  if (!args.positional.empty() || args.json || args.archived || args.permanent || args.approve_elevation)
+    throw std::runtime_error("invalid browser guardian arguments");
+  for (const auto& [key,value]:args.values)
+    if (key!="--root" && key!="--profile" && key!="--url" && key!="--ready-fd"
+        && key!="--browser" && key!="--browser-mode")
+      throw std::runtime_error("invalid browser guardian option");
   const auto root=args.values.contains("--root") ? Path(args.values.at("--root")) : stfc::profiles::DefaultCatalogRoot();
   const auto id=Required(args,"--profile"),url=Required(args,"--url");
-  if (!url.starts_with("https://") || url.size()>16384 || url.find_first_of("\"\r\n\t ")!=std::string::npos)
+  if (id.size()!=32 || id.find_first_not_of("0123456789abcdef")!=std::string::npos)
+    throw std::runtime_error("invalid browser profile ID");
+  if (!stfc::profiles::IsSafeBrowserUrl(std::string_view(url)))
     throw std::runtime_error("invalid isolated browser URL");
+  const auto option=[&](const char* name)->std::optional<std::string_view> {
+    const auto item=args.values.find(name);
+    return item==args.values.end() ? std::nullopt : std::optional<std::string_view>(item->second);
+  };
+  const auto requested=stfc::profiles::ParseBrowserLaunchOptions(option("--browser"),option("--browser-mode"));
   const auto descriptor=Required(args,"--ready-fd");
   std::size_t used=0;
   const int ready_fd=std::stoi(descriptor,&used);
   if (used!=descriptor.size() || ready_fd<3 || fcntl(ready_fd,F_GETFD)==-1)
     throw std::runtime_error("invalid browser readiness descriptor");
   fcntl(ready_fd,F_SETFD,FD_CLOEXEC);
+  if (requested && requested->mode==stfc::profiles::BrowserMode::kIncognitoTest) {
+    if (!std::filesystem::is_regular_file(Path(stfc::profiles::BrowserExecutablePath(requested->app))))
+      throw std::runtime_error("The selected browser is not installed in Applications.");
+    if (!stfc::profiles::MacBrowserAllowsPrivateWindow(
+        stfc::profiles::BrowserPreferenceDomain(requested->app),requested->app))
+      throw std::runtime_error("The selected browser's private-browsing policy does not allow this experiment or could not be read.");
+    auto parts=stfc::profiles::BuildMacBrowserCommand(*requested,{},url);
+    std::vector<char*> argv; for (auto& value:parts) argv.push_back(value.data()); argv.push_back(nullptr);
+    pid_t opener=0;
+    if (posix_spawn(&opener,parts.front().c_str(),nullptr,nullptr,argv.data(),environ)!=0)
+      throw std::runtime_error("could not request the private browser window");
+    int result=0;
+    while (waitpid(opener,&result,0)<0) if (errno!=EINTR) throw std::runtime_error("could not observe the browser opener");
+    if (!WIFEXITED(result) || WEXITSTATUS(result)!=0)
+      throw std::runtime_error("macOS did not accept the private browser request");
+    // This acknowledges only LaunchServices acceptance. The ordinary browser
+    // can reuse its existing private session; we own no browser/data lease or
+    // process group, and must never terminate or claim isolation of that tree.
+    const char ready='R';
+    if (write(ready_fd,&ready,1)!=1) throw std::runtime_error("browser opener acknowledgment failed");
+    close(ready_fd);
+    return 0;
+  }
   stfc::profiles::BrowserLease lease(root,id);
-  auto data=lease.Directory()/"browser";
+  auto data=lease.Directory()/(requested ? stfc::profiles::BrowserDataDirectoryName(requested->app) : "browser");
   if (std::filesystem::is_symlink(std::filesystem::symlink_status(data)))
     throw std::runtime_error("isolated browser directory is redirected");
   std::filesystem::create_directory(data);
   std::filesystem::path browser;
-  for (const auto& [candidate,domain]:std::vector<std::pair<std::filesystem::path,std::string>>{
-       {"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge","com.microsoft.Edge"},
-       {"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","com.google.Chrome"}})
-    if (std::filesystem::is_regular_file(candidate) && stfc::profiles::MacBrowserAllowsPrivateStore(domain)) {
+  for (const auto app:{stfc::profiles::BrowserApp::kEdge,stfc::profiles::BrowserApp::kChrome}) {
+    if (requested && requested->app!=app) continue;
+    const auto candidate=Path(stfc::profiles::BrowserExecutablePath(app));
+    if (std::filesystem::is_regular_file(candidate)
+        && stfc::profiles::MacBrowserAllowsPrivateStore(stfc::profiles::BrowserPreferenceDomain(app))) {
       browser=std::filesystem::canonical(candidate); break;
     }
-  if (browser.empty()) throw std::runtime_error("Chrome or Edge without a UserDataDir policy override is required for isolated sign-in");
-  std::vector<std::string> parts{browser.string(),"--user-data-dir="+data.string(),"--no-first-run",
+  }
+  if (browser.empty()) throw std::runtime_error(requested
+      ? "The selected browser must be installed in Applications without a UserDataDir policy override."
+      : "Chrome or Edge without a UserDataDir policy override is required for isolated sign-in");
+  std::vector<std::string> parts=requested
+      ? stfc::profiles::BuildMacBrowserCommand(*requested,lease.Directory(),url)
+      : std::vector<std::string>{browser.string(),"--user-data-dir="+data.string(),"--no-first-run",
                                 "--disable-background-mode","--new-window",url};
   std::vector<char*> argv; for (auto& value:parts) argv.push_back(value.data()); argv.push_back(nullptr);
   posix_spawnattr_t attributes;
@@ -277,6 +323,17 @@ int Run(const std::vector<std::string>& input)
 #if ! _WIN32
     if (args.operation=="--internal-browser") return InternalBrowser(args);
 #endif
+    if (args.values.contains("--browser") || args.values.contains("--browser-mode")) {
+      if (args.operation!="launch") throw std::runtime_error("browser options apply only to macOS profile launch");
+#if !__APPLE__
+      throw std::runtime_error("browser options apply only to macOS profile launch");
+#endif
+      const auto option=[&](const char* name)->std::optional<std::string_view> {
+        const auto item=args.values.find(name);
+        return item==args.values.end() ? std::nullopt : std::optional<std::string_view>(item->second);
+      };
+      stfc::profiles::ParseBrowserLaunchOptions(option("--browser"),option("--browser-mode"));
+    }
 #if _WIN32
     if (args.operation=="--internal-user-import") {
       if (args.positional.size()!=2 || args.json || args.approve_elevation || !args.values.empty())
@@ -429,6 +486,8 @@ int Run(const std::vector<std::string>& input)
 #endif
     }
     if (args.values.contains("--root")) request["root"]=args.values.at("--root");
+    if (args.values.contains("--browser")) request["browser"]=args.values.at("--browser");
+    if (args.values.contains("--browser-mode")) request["browserMode"]=args.values.at("--browser-mode");
     if (args.values.contains("--game")) request["gameDirectory"]=args.values.at("--game");
     if (args.values.contains("--installation"))
       request[(args.operation=="create" || args.operation=="edit")?"preferredInstallationId":"installationId"]=args.values.at("--installation");

@@ -1,5 +1,6 @@
 #include "stfc_profiles/catalog.h"
 #include "stfc_profiles/identity.h"
+#include "stfc_profiles/browser_launch.h"
 #include "stfc_profiles/prefs_store.h"
 #include "stfc_profiles/session.h"
 #if __APPLE__
@@ -34,6 +35,11 @@ namespace fs=std::filesystem;
 void Check(bool condition,const std::string& message) { if (!condition) throw std::runtime_error(message); }
 template<class Action> void Throws(Action action,const char* message)
 { try { action(); } catch (const std::exception&) { return; } throw std::runtime_error(message); }
+std::string FixtureBytes(const fs::path& path)
+{
+  std::ifstream input(path,std::ios::binary);Check(bool(input),"synthetic fixture file unavailable");
+  return {std::istreambuf_iterator<char>(input),{}};
+}
 struct Fixture {
   fs::path root;
   std::vector<std::string> created_ids;
@@ -91,6 +97,82 @@ void CatalogLocationIsReadOnly()
   const auto rejected=f.Call({{"operation","catalog-location"}});
   Check(!rejected.value("ok",false)&&fs::is_empty(f.root),"read-only location request published catalog state");
 }
+void BrowserChoicesAreExplicitAndClosed()
+{
+  Check(!ParseBrowserLaunchOptions(std::nullopt,std::nullopt),"omitted browser options changed legacy launch selection");
+  for(const auto app:{BrowserApp::kChrome,BrowserApp::kEdge}) {
+    const auto token=BrowserAppToken(app);
+    const auto isolated=ParseBrowserLaunchOptions(token,std::nullopt);
+    Check(isolated && isolated->app==app && isolated->mode==BrowserMode::kIsolated,"explicit browser did not default to isolated mode");
+    for(const auto mode:{BrowserMode::kIsolated,BrowserMode::kIncognitoTest}) {
+      const auto parsed=ParseBrowserLaunchOptions(token,BrowserModeToken(mode));
+      Check(parsed && parsed->app==app && parsed->mode==mode,"typed browser option round trip changed its selection");
+    }
+  }
+  for(const auto* app:{"","Chrome","safari","chrome --incognito"})
+    Throws([&]{ParseBrowserLaunchOptions(app,std::nullopt);},"unsupported browser token was accepted");
+  for(const auto* mode:{"","private","Incognito-test","isolated --new-window"})
+    Throws([&]{ParseBrowserLaunchOptions("chrome",mode);},"unsupported browser mode was accepted");
+  Throws([]{ParseBrowserLaunchOptions(std::nullopt,"incognito-test");},"browser mode was accepted without a browser");
+  const auto arguments=[](std::initializer_list<std::string_view> input) {
+    const std::vector<std::string_view> values(input);return ParseBrowserLaunchArguments(values);
+  };
+  Check(!arguments({"-logFile","/synthetic/log","-stfc-profile","00000000000000000000000000000000"}),
+        "unrelated game arguments selected a browser");
+  const auto parsed=arguments({"-logFile","/synthetic/log","-stfc-profile-browser","edge",
+      "-stfc-profile-browser-mode","incognito-test"});
+  Check(parsed && parsed->app==BrowserApp::kEdge && parsed->mode==BrowserMode::kIncognitoTest,
+        "exact game browser flags lost their typed selection");
+  Throws([&]{arguments({"-stfc-profile-browser"});},"missing game browser value was accepted");
+  Throws([&]{arguments({"-stfc-profile-browser","chrome","-stfc-profile-browser-mode"});},"missing game mode value was accepted");
+  Throws([&]{arguments({"-stfc-profile-browser-mode","isolated"});},"game mode without a browser was accepted");
+  Throws([&]{arguments({"-stfc-profile-browser","chrome","-stfc-profile-browser","edge"});},"duplicate game browser flags were accepted");
+  Throws([&]{arguments({"-stfc-profile-browser","chrome","-stfc-profile-browser-mode","isolated",
+      "-stfc-profile-browser-mode","incognito-test"});},"duplicate game mode flags were accepted");
+  const std::string url="https://example.invalid/sign-in?state=a%2Bb&return=stfc%3A%2F%2Fok&scope=a%20b";
+  const auto profile=fs::path("/synthetic/profile with spaces");
+  for(const auto app:{BrowserApp::kChrome,BrowserApp::kEdge}) {
+    const auto isolated=BuildMacBrowserCommand({app,BrowserMode::kIsolated},profile,url);
+    const auto data=profile/(app==BrowserApp::kChrome?"browser-chrome":"browser-edge");
+    Check(isolated==std::vector<std::string>{std::string(BrowserExecutablePath(app)),"--user-data-dir="+data.string(),
+        "--no-first-run","--disable-background-mode","--new-window",url},"isolated browser argv changed data ownership or URL bytes");
+    const auto experiment=BuildMacBrowserCommand({app,BrowserMode::kIncognitoTest},profile,url);
+    Check(experiment==std::vector<std::string>{"/usr/bin/open","-n","-a",std::string(BrowserApplicationPath(app)),
+        "--args",app==BrowserApp::kChrome?"--incognito":"--inprivate",url},
+        "private experiment used a data directory, omitted a fresh opener instance or changed URL bytes");
+  }
+  Check(IsSafeBrowserUrl(std::u16string(url.begin(),url.end())),"UTF-16 URL validation disagreed with safe ASCII URL");
+  for(const auto& unsafe:std::vector<std::string>{"http://example.invalid/","https://example.invalid/\nnext",
+      "https://example.invalid/\tvalue","https://example.invalid/\"quoted",std::string("https://example.invalid/\0tail",29)}) {
+    Check(!IsSafeBrowserUrl(std::string_view(unsafe)),"unsafe browser URL was accepted");
+    Throws([&]{BuildMacBrowserCommand({BrowserApp::kChrome,BrowserMode::kIncognitoTest},profile,unsafe);},
+        "unsafe URL reached the private browser command");
+  }
+  Throws([&]{BuildMacBrowserCommand({static_cast<BrowserApp>(99),BrowserMode::kIsolated},profile,url);},"invalid browser enum was accepted");
+  Throws([&]{BuildMacBrowserCommand({BrowserApp::kChrome,static_cast<BrowserMode>(99)},profile,url);},"invalid browser mode enum was accepted");
+}
+void BrowserCatalogOptionsFailBeforeStorage()
+{
+  Fixture f;
+  for(const auto& request:std::vector<Json>{
+      {{"operation","list"},{"browser","chrome"}},{{"operation","create"},{"name","Unused"},{"browser","edge"}},
+      {{"operation","launch-ordinary"},{"browser","chrome"}},{{"operation","launch"},{"browser",false}},
+      {{"operation","launch"},{"browser",Json::array()}},{{"operation","launch"},{"browser","safari"}},
+      {{"operation","launch"},{"browser","chrome"},{"browserMode",0}},
+      {{"operation","launch"},{"browser","edge"},{"browserMode","private"}},
+      {{"operation","launch"},{"browserMode","incognito-test"}}}) {
+    const auto denied=f.Call(request);
+    Check(!denied.value("ok",false) && denied.at("error").at("code")=="invalid_request" && fs::is_empty(f.root),
+          "invalid browser selection touched the catalog or escaped typed validation");
+  }
+#if _WIN32
+  for(const auto* app:{"chrome","edge"}) for(const auto* mode:{"isolated","incognito-test"}) {
+    const auto denied=f.Call({{"operation","launch"},{"browser",app},{"browserMode",mode}});
+    Check(!denied.value("ok",false) && denied.at("error").at("code")=="platform_unavailable" && fs::is_empty(f.root),
+          "Mac browser options affected a Windows catalog or launch");
+  }
+#endif
+}
 #if _WIN32
 void NativeApiProjectsTypedDefault()
 {
@@ -135,10 +217,26 @@ void InstallationRegistrationsBindPhysicalDirectories()
   }
   std::ofstream(registration_file,std::ios::binary)<<registration_bytes;
   Check(ValidId(id) && installation.at("state")=="available" && installation.at("physicalIdentity").get<std::string>().size()==64,"installation lacks stable physical binding");
+  const auto baseline=f.Call({{"apiVersion",2},{"operation","installations"}});
+  const auto root_finder=f.root/"installations"/".DS_Store", metadata_finder=registration_file.parent_path()/".DS_Store";
+  for(const auto& file:{root_finder,metadata_finder}) std::ofstream(file)<<"synthetic Finder metadata";
+  const auto finder_list=f.Call({{"apiVersion",2},{"operation","installations"}});
+  Check(finder_list.at("installations")==baseline.at("installations") && finder_list.at("issues").empty()
+      && finder_list.at("revision")==baseline.at("revision"),"Finder metadata changed registration discovery or revision");
+  const auto finder_lookup=f.Call({{"apiVersion",2},{"operation","installation-paths"},{"installationId",id}});
+  Check(finder_lookup.value("ok",false) && finder_lookup.at("installation")==installation,"Finder metadata blocked an existing installation lookup");
+  const auto unknown=registration_file.parent_path()/"unexpected-file";
+  std::ofstream(unknown)<<"synthetic unknown metadata";
+  const auto refused_unknown=f.Call({{"apiVersion",2},{"operation","installation-paths"},{"installationId",id}});
+  Check(!refused_unknown.value("ok",false) && refused_unknown.at("error").at("code")=="interrupted_write",
+        "unknown installation metadata was ignored with Finder metadata");
+  fs::remove(unknown);
   auto alias=(game/"..").lexically_normal()/game.filename();
   auto alias_name=alias.wstring();for (auto& ch:alias_name) ch=std::towupper(ch);
   const auto same=f.Call({{"apiVersion",2},{"operation","register-installation"},{"name","Different label"},{"gameDirectory",fs::path(alias_name).string()}});
   Check(same.value("ok",false) && same.at("created")==false && same.at("installation")==installation,"alias registration duplicated or retargeted original installation");
+  for(const auto& file:{root_finder,metadata_finder})
+    Check(fs::is_regular_file(file) && FixtureBytes(file)=="synthetic Finder metadata","registration lookup altered Finder metadata");
   const auto newer=f.Call({{"apiVersion",2},{"operation","create"},{"name","Bound account"},{"preferredInstallationId",id}});
   Check(newer.value("ok",false),newer.dump());
   auto account=newer.at("profile");const auto account_id=account.at("id").get<std::string>();
@@ -236,8 +334,23 @@ void DefaultIsTypedMetadataOnly()
   Check(!profile.contains("preferencesInitialized") && !profile.contains("configPath") && !profile.contains("logPath"),"Default claims isolated data ownership");
   Check(profile.at("preferenceScope")=="windows-user" && profile.at("configurationScope")=="installation","Default data scopes are incorrect");
   Check(std::distance(fs::directory_iterator(f.root/"profiles"/id),fs::directory_iterator{})==1,"Default created isolated account files");
+  const auto baseline=f.Call({{"apiVersion",2},{"operation","list"}});
+  const auto active_finder=f.root/"profiles"/".DS_Store", archived_finder=f.root/"archives"/".DS_Store",
+      descriptor_finder=f.root/"profiles"/id/".DS_Store";
+  for(const auto& file:{active_finder,archived_finder,descriptor_finder}) std::ofstream(file)<<"synthetic Finder metadata";
+  const auto finder_list=f.Call({{"apiVersion",2},{"operation","list"}});
+  Check(finder_list.at("profiles")==baseline.at("profiles") && finder_list.at("issues").empty()
+      && finder_list.at("revision")==baseline.at("revision"),"Finder metadata changed typed Default discovery or revision");
   Check(f.Call({{"apiVersion",2},{"operation","ensure-default"}}).at("profile")==profile,"ensure changed persistent Default identity");
   Check(f.Call({{"apiVersion",2},{"operation","resolve-default"}}).at("profile")==profile,"resolve disagrees with ensure");
+  for(const auto& file:{active_finder,archived_finder,descriptor_finder})
+    Check(fs::is_regular_file(file) && FixtureBytes(file)=="synthetic Finder metadata","Default discovery altered Finder metadata");
+  for(const auto* name:{"unexpected-file",".write-interrupted"}) {
+    const auto unknown=f.root/"profiles"/id/name;std::ofstream(unknown)<<"synthetic unknown metadata";
+    const auto refused=f.Call({{"apiVersion",2},{"operation","resolve-default"}});
+    Check(!refused.value("ok",false),"unknown Default metadata was ignored with Finder metadata");
+    fs::remove(unknown);
+  }
   Check(f.Call({{"operation","list"}}).at("profiles").size()==1,"older client received typed Default as isolated profile");
   const auto old_direct=f.Call({{"operation","paths"},{"id",id}});
   Check(!old_direct.value("ok",false) && old_direct.at("error").at("code")=="api_version","older client opened Default as isolated profile");
@@ -311,6 +424,54 @@ void IncompleteEntriesAreVisibleFailures()
   std::ofstream(incomplete/"metadata.json")<<"{invalid";
   response=f.Call({{"operation","list"}});
   Check(!response.value("ok",false) || (response.contains("issues") && !response.at("issues").empty()),"corrupt metadata silently disappeared");
+}
+void FinderMetadataPreservesCatalogIdentity()
+{
+  Fixture f;const auto profile=f.Create("Synthetic profile");const auto id=profile.at("id").get<std::string>();
+  const auto baseline=f.Call({{"operation","list"}});
+  const auto active_finder=f.root/"profiles"/".DS_Store", archived_finder=f.root/"archives"/".DS_Store",
+      profile_finder=f.root/"profiles"/id/".DS_Store";
+  for(const auto& file:{active_finder,archived_finder,profile_finder}) std::ofstream(file)<<"synthetic Finder metadata";
+  const auto listed=f.Call({{"operation","list"}});
+  Check(listed.value("ok",false) && listed.at("profiles")==baseline.at("profiles") && listed.at("issues").empty()
+      && listed.at("revision")==baseline.at("revision"),"plain Finder metadata changed profile identity or catalog revision");
+  const auto archived=f.Mutate("archive",id);Check(archived.value("ok",false),archived.dump());
+  const auto archived_list=f.Call({{"operation","list"},{"archived",true}});
+  Check(archived_list.value("ok",false) && archived_list.at("profiles").size()==1 && archived_list.at("issues").empty()
+      && archived_list.at("profiles").front().at("id")==id
+      && archived_list.at("profiles").front().at("name")==profile.at("name"),"Finder metadata blocked archive discovery");
+  std::ofstream(archived_finder,std::ios::trunc)<<"synthetic changed Finder metadata";
+  const auto refreshed_archive=f.Call({{"operation","list"},{"archived",true}});
+  Check(refreshed_archive.at("profiles")==archived_list.at("profiles")
+      && refreshed_archive.at("revision")==archived_list.at("revision"),"Finder metadata contents changed archive revision");
+  const auto restored=f.Mutate("restore",id,true);
+  Check(restored.value("ok",false) && restored.at("profile")==profile,"Finder metadata changed profile identity during archive/restore");
+  Check(FixtureBytes(active_finder)=="synthetic Finder metadata" && FixtureBytes(profile_finder)=="synthetic Finder metadata"
+      && FixtureBytes(archived_finder)=="synthetic changed Finder metadata","catalog operations changed Finder metadata");
+}
+void FinderMetadataDoesNotHideUnknownEntries()
+{
+  Fixture f;const auto profile=f.Create("Valid");
+  const auto ordinary=f.root/"profiles"/"notes.txt";std::ofstream(ordinary)<<"synthetic unknown file";
+  const auto invalid=f.root/"profiles"/"invalid-profile", staged=f.root/"profiles"/".create-interrupted",
+      finder=f.root/"profiles"/".DS_Store";
+  for(const auto& path:{invalid,staged,finder}) fs::create_directory(path);
+  const auto listed=f.Call({{"operation","list"}});
+  Check(listed.value("ok",false) && listed.at("profiles").size()==1
+      && listed.at("profiles").front()==profile,"unknown entries displaced the valid profile");
+  for(const auto& path:{ordinary,invalid,staged,finder}) {
+    bool reported=false;
+    for(const auto& issue:listed.at("issues")) reported|=issue.at("id")==path.filename().string();
+    Check(reported && fs::exists(path),"unknown file, malformed directory or interrupted creation was concealed");
+  }
+  fs::remove(finder);
+  const auto target=f.root/"synthetic-link-target";std::ofstream(target)<<"synthetic Finder target";
+  std::error_code error;fs::create_symlink(target,finder,error);
+  if(!error) {
+    const auto linked=f.Call({{"operation","list"}});bool reported=false;
+    for(const auto& issue:linked.at("issues")) reported|=issue.at("id")==".DS_Store";
+    Check(reported && fs::is_symlink(fs::symlink_status(finder)),"linked Finder metadata was silently ignored or changed");
+  } else std::cout<<"Finder symlink fixture unavailable: "<<error.message()<<'\n';
 }
 void LifecycleRequiresBothWriterAndBrowserInactivity()
 {
@@ -449,11 +610,12 @@ int main(int argc,char** argv)
     }
 #endif
     if (argc==4 && std::string_view(argv[1])=="--hold-lease") return HoldLease(fs::u8path(argv[2]),argv[3]);
-    CatalogLocationIsReadOnly();
+    CatalogLocationIsReadOnly();BrowserChoicesAreExplicitAndClosed();BrowserCatalogOptionsFailBeforeStorage();
 #if _WIN32
     DefaultIsTypedMetadataOnly();NativeApiProjectsTypedDefault();InstallationRegistrationsBindPhysicalDirectories();OrdinaryLaunchDoesNotRequestIsolation();
 #endif
-    IdentityRevisionAndConflict();IncompleteEntriesAreVisibleFailures();LifecycleRequiresBothWriterAndBrowserInactivity();CrossProcessExclusionAndIdentity();
+    IdentityRevisionAndConflict();IncompleteEntriesAreVisibleFailures();FinderMetadataPreservesCatalogIdentity();
+    FinderMetadataDoesNotHideUnknownEntries();LifecycleRequiresBothWriterAndBrowserInactivity();CrossProcessExclusionAndIdentity();
     std::cout<<"profile catalog tests passed\n";return 0;
   } catch (const std::exception& error) { std::cerr<<"profile catalog tests failed: "<<error.what()<<'\n';return 1; }
 }
