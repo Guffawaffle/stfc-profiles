@@ -291,8 +291,11 @@ void Populate(HWND window, Window& state) {
 }
 
 void Controls(HWND window, Window& state) {
+  if (state.options.update && !state.options.reopen_available)
+    SendDlgItemMessageW(window, reopen, BM_SETCHECK, BST_UNCHECKED, 0);
   EnableWindow(GetDlgItem(window, reopen),
-               state.options.update && !state.busy && !state.result.accepted && !state.terminal);
+               state.options.update && state.options.reopen_available && !state.busy && !state.result.accepted &&
+                   !state.terminal);
   EnableWindow(GetDlgItem(window, refresh), !state.busy && !state.result.accepted && !state.terminal);
   EnableWindow(GetDlgItem(window, cancel), !state.busy || state.inspecting);
   SetDlgItemTextW(window, cancel, state.result.accepted || state.terminal ? L"Close" : L"Cancel");
@@ -497,7 +500,8 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             state->preview_valid = false;
           state->retry = !event.terminal && HasFailedRestarts(state->plan);
           state->restore =
-              !event.terminal && !state->retry && event.accepted && !event.completed && HasStoppedSessions(state->plan);
+              !event.terminal && !state->retry && event.accepted && !event.completed &&
+              (!event.applied || state->options.reopen_available) && HasStoppedSessions(state->plan);
         }
         Populate(window, *state);
         if (event.finished) {
@@ -513,12 +517,15 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
             if (!state->plan.message.empty())
               detail += L"\n" + Wide(state->plan.message);
             Status(window, detail);
-          } else if (!state->result.accepted)
+          } else if (!state->result.accepted) {
             Status(
                 window,
                 NeedsAttention(state->plan)
                     ? L"Some sessions need attention. Close those sessions manually, then Refresh before continuing."
                     : L"Only the listed running sessions will close. Saved profiles that are not running stay closed.");
+            if (state->options.update && !state->options.reopen_available && !NeedsAttention(state->plan))
+              Status(window, L"Only the listed sessions will close. After updating, start the game normally to reopen them.");
+          }
           Controls(window, *state);
           if (state->close_after_inspect && !state->result.accepted)
             DestroyWindow(window);
@@ -546,7 +553,8 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         const auto operation = state->retry ? Operation::Retry : state->restore ? Operation::Restore : Operation::Run;
         if (operation == Operation::Run && state->result.accepted)
           return 0;
-        const bool selected = SendDlgItemMessageW(window, reopen, BM_GETCHECK, 0, 0) == BST_CHECKED;
+        const bool selected = (!state->options.update || state->options.reopen_available) &&
+                              SendDlgItemMessageW(window, reopen, BM_GETCHECK, 0, 0) == BST_CHECKED;
         Begin(window, *state, operation, selected);
       }
       return 0;
@@ -657,8 +665,11 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
                   {24, 524, 500, 22}, Font::Body, false);
     if (!options.update)
       SetDlgItemTextW(window, reopen, L"Reopen these running sessions");
-    SendDlgItemMessageW(window, reopen, BM_SETCHECK, BST_CHECKED, 0);
-    if (!options.update)
+    else if (!options.reopen_available)
+      SetDlgItemTextW(window, reopen, L"Reopen unavailable for this version");
+    SendDlgItemMessageW(window, reopen, BM_SETCHECK,
+                       options.update && !options.reopen_available ? BST_UNCHECKED : BST_CHECKED, 0);
+    if (!options.update || !options.reopen_available)
       EnableWindow(GetDlgItem(window, reopen), FALSE);
     theme.Control(window, L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP, {24, 568, 112, 40}, Font::Strong);
     theme.Control(window, L"BUTTON", L"Cancel", cancel, BS_OWNERDRAW | WS_TABSTOP, {498, 568, 116, 40}, Font::Strong);

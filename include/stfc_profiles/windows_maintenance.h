@@ -13,6 +13,9 @@ struct WindowsMaintenanceOptions {
   WindowsLauncherAppearance appearance;
   bool update = false;
   std::string target_label;
+  // A valid update can install without the new runtime's optional reopen host.
+  // Failed application may still recover through the original runtime.
+  bool reopen_available = true;
   // Called after explicit confirmation and reservation, before the first close.
   // A failure is terminal; the view never repeats an authenticated READY handoff.
   std::function<void(const MaintenancePlan&, bool reopen)> accepted;

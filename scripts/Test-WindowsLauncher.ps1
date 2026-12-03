@@ -77,7 +77,7 @@ try {
     Invoke-Fixture -Target 'maintenance-tests'
     Invoke-Fixture -Target 'windows-launcher-ui-tests' -ImageName 'picker'
     foreach ($case in @('cancel', 'restart-preview', 'oversized-plan', 'update-retry', 'acceptance-failure', 'no-reopen',
-            'partial-close-failure', 'continuation-loss', 'no-reopen-apply-failure', 'long-error', 'layout-stability')) {
+            'no-reopen-unavailable', 'partial-close-failure', 'continuation-loss', 'no-reopen-apply-failure', 'long-error', 'layout-stability')) {
         $image = if ($case -in @('restart-preview', 'long-error', 'layout-stability')) { "maintenance-$case" } else { $null }
         Invoke-Fixture -Target 'windows-maintenance-ui-tests' -Arguments @($case) -ImageName $image
     }

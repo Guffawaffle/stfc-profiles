@@ -519,6 +519,11 @@ MaintenanceCoordinator::MaintenanceCoordinator(const std::filesystem::path&, con
 }
 MaintenanceCoordinator::~MaintenanceCoordinator() = default;
 const MaintenancePlan& MaintenanceCoordinator::Plan() const noexcept { return impl_->plan; }
+std::string MaintenanceCoordinator::ExportPlan() const { return detail::EncodeMaintenancePlan(impl_->plan).dump(); }
+void MaintenanceCoordinator::ImportPlan(std::string_view serialized) {
+  Worker();
+  impl_->plan.message = nlohmann::json::parse(serialized).at("message").get<std::string>();
+}
 void MaintenanceCoordinator::Refresh() {
   Worker();
   ++refreshes;
@@ -623,6 +628,7 @@ int main(int argc, char** argv) try {
   WindowsMaintenanceOptions options;
   options.update = mode != "restart-preview";
   options.target_label = "fixture";
+  options.reopen_available = mode != "no-reopen-unavailable";
   options.accepted = [&](const MaintenancePlan& plan, bool reopen) {
     Worker();
     Require(plan.sessions.size() == (mode == "layout-stability" ? 34u : 13u) &&
@@ -640,9 +646,15 @@ int main(int argc, char** argv) try {
     if (mode == "no-reopen-apply-failure")
       throw std::runtime_error("Synthetic apply refusal");
   };
-  options.after_apply = [&](MaintenanceCoordinator&, const MaintenanceProgress&) {
+  options.after_apply = [&](MaintenanceCoordinator& coordinator, const MaintenanceProgress& report) {
     Worker();
     ++finalized;
+    if (!options.reopen_available) {
+      auto plan = nlohmann::json::parse(coordinator.ExportPlan());
+      plan["message"] = "The update is installed. Start the game normally to reopen sessions.";
+      coordinator.ImportPlan(plan.dump());
+      report(coordinator.Plan());
+    }
   };
   options.restart = [&](MaintenanceCoordinator& coordinator, const MaintenanceProgress& report, bool failed_only) {
     Worker();
@@ -665,7 +677,8 @@ int main(int argc, char** argv) try {
       Require(!IsWindowEnabled(action), "loading preview was prematurely confirmable");
       allow_inspection = true;
       const auto count = mode == "oversized-plan" ? 96 : mode == "layout-stability" ? 34 : 13;
-      const auto action_label = options.update ? L"Update and restart " + std::to_wstring(count)
+      const auto action_label = !options.reopen_available ? std::wstring{L"Close sessions and update"}
+                                : options.update ? L"Update and restart " + std::to_wstring(count)
                                                : L"Restart " + std::to_wstring(count) + L" sessions";
       Wait([&] { return IsWindowEnabled(action) && Text(action) == action_label; });
       Unshifted(window, geometry, "loaded");
@@ -681,8 +694,16 @@ int main(int argc, char** argv) try {
       Unshifted(window, geometry, "copyable installation footer");
       const auto reopen = GetDlgItem(window, 205);
       Require((GetWindowLongPtrW(reopen, GWL_STYLE) & BS_TYPEMASK) == BS_AUTOCHECKBOX &&
-                  SendMessageW(reopen, BM_GETCHECK, 0, 0) == BST_CHECKED,
+                  SendMessageW(reopen, BM_GETCHECK, 0, 0) ==
+                      (options.reopen_available ? BST_CHECKED : BST_UNCHECKED),
               "styled reopening control lost its native auto-checkbox type or initial checked state");
+      if (!options.reopen_available) {
+        Require(!IsWindowEnabled(reopen) && Text(reopen) == L"Reopen unavailable for this version",
+                "unsupported reopening remained selectable");
+        Require(Text(GetDlgItem(window, 203)).find(L"start the game normally") != std::wstring::npos,
+                "install-only preview omitted normal-start guidance");
+        Unshifted(window, geometry, "unsupported reopen preview");
+      }
       if (mode == "restart-preview") {
         Require(!IsWindowEnabled(reopen) && Text(reopen) == L"Reopen these running sessions" &&
                     Text(window) == L"Restart STFC sessions",
@@ -742,6 +763,8 @@ int main(int argc, char** argv) try {
         Require(Text(action) == L"Close sessions and update", "unchecked reopen kept a restart promise");
         Unshifted(window, geometry);
       }
+      if (!options.reopen_available)
+        SendMessageW(reopen, BM_SETCHECK, BST_CHECKED, 0); // A forged control state cannot request reopening.
       Focus(GetDlgItem(window, 201));
       TabTo(window, action);
       Require((GetWindowLongPtrW(action, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
@@ -819,10 +842,13 @@ int main(int argc, char** argv) try {
         Require(applies == 1 && finalized == 0 && retries == 1, "recovery repeated a refused update");
         Require(Text(GetDlgItem(window, 203)).find(L"not installed") != std::wstring::npos,
                 "recovery claimed the refused update was installed");
-      } else if (mode == "no-reopen") {
+      } else if (mode == "no-reopen" || mode == "no-reopen-unavailable") {
         Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && Text(GetDlgItem(window, 207)) == L"Close"; });
         Require(applies == 1 && finalized == 1 && starts == 0,
                 "unchecked reopen suppressed finalization or launched games");
+        if (!options.reopen_available)
+          Require(Text(GetDlgItem(window, 203)).find(L"Start the game normally") != std::wstring::npos,
+                  "installed result omitted normal-start guidance");
       } else if (mode == "partial-close-failure") {
         Wait([&] { return IsWindowEnabled(action) && Text(action) == L"Reopen stopped sessions"; });
         Require(applies == 0, "failed close still applied the update");

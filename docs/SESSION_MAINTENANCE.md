@@ -21,6 +21,14 @@ community mod's signed payload verification and replacement. Profile and game
 updaters share the same session coordination rather than implementing their own
 lists of games to close.
 
+An update producer can set `WindowsMaintenanceOptions.reopen_available` to false
+when the verified target cannot reopen sessions automatically. The native view
+keeps the existing layout, disables and clears the reopening choice, and permits
+installation without reopening. Optional post-install setup must return normally
+with start-the-game guidance when unsupported. A failed apply can still reopen
+through the unchanged original runtime; a committed update never falls back to
+that old runtime's launch code.
+
 ## Coordination and failure behavior
 
 The pending maintenance gate is separate from session lifetime installation
