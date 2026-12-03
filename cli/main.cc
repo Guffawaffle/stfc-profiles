@@ -453,18 +453,18 @@ int Run(const std::vector<std::string>& input)
     }
     if (!installation && args.operation!="list" && args.operation!="create" && args.operation!="rename" && args.operation!="edit" && args.operation!="label"
         && args.operation!="archive" && args.operation!="restore" && args.operation!="delete"
-        && args.operation!="launch" && args.operation!="sessions" && args.operation!="shortcut" && args.operation!="catalog-location" && args.operation!="import-sources"
+        && args.operation!="launch" && args.operation!="launcher-launch" && args.operation!="launcher-state" && args.operation!="sessions" && args.operation!="shortcut" && args.operation!="catalog-location" && args.operation!="import-sources"
         && args.operation!="ensure-default" && args.operation!="resolve-default"
         && args.operation!="installations" && args.operation!="register-installation" && args.operation!="installation-paths")
       throw std::runtime_error("unknown command: "+args.operation);
     if ((args.operation=="catalog-location" || args.operation=="import-sources") && args.values.contains("--root"))
       throw std::runtime_error("location reports the OS-user root; omit --root");
-    if (args.values.contains("--profile") && (args.operation=="list" || args.operation=="create" || args.operation=="sessions" || args.operation=="catalog-location" || args.operation=="import-sources" || args.operation=="ensure-default" || args.operation=="resolve-default" || args.operation=="installations" || args.operation=="register-installation" || args.operation=="installation-paths"))
+    if (args.values.contains("--profile") && (args.operation=="list" || args.operation=="launcher-state" || args.operation=="create" || args.operation=="sessions" || args.operation=="catalog-location" || args.operation=="import-sources" || args.operation=="ensure-default" || args.operation=="resolve-default" || args.operation=="installations" || args.operation=="register-installation" || args.operation=="installation-paths"))
       throw std::runtime_error("--profile is not accepted for this command");
     if (args.values.contains("--output") && args.operation!="shortcut")
       throw std::runtime_error("--output applies only to shortcut");
     if (args.values.contains("--game") && !installation && args.operation!="create" && args.operation!="edit"
-        && args.operation!="launch" && args.operation!="shortcut" && args.operation!="register-installation")
+        && args.operation!="launch" && args.operation!="launcher-launch" && args.operation!="shortcut" && args.operation!="register-installation")
       throw std::runtime_error("--game is not accepted for this command");
     if (args.values.contains("--expected-revision") && args.operation!="rename" && args.operation!="edit" && args.operation!="label"
         && args.operation!="archive" && args.operation!="restore" && args.operation!="delete")
@@ -474,14 +474,14 @@ int Run(const std::vector<std::string>& input)
     if (args.values.contains("--url") || args.values.contains("--ready-fd"))
       throw std::runtime_error("browser guardian arguments require the internal browser command");
     if (args.values.contains("--installation") && !installation && args.operation!="create" && args.operation!="edit"
-        && args.operation!="launch" && args.operation!="shortcut" && args.operation!="installation-paths")
+        && args.operation!="launch" && args.operation!="launcher-launch" && args.operation!="shortcut" && args.operation!="installation-paths")
       throw std::runtime_error("--installation is not accepted for this command");
     if (args.operation=="edit" && !args.values.contains("--game") && !args.values.contains("--installation"))
       throw std::runtime_error("edit requires --game PATH; use rename to change the display name");
     Json request{{"operation",args.operation},{"archived",args.archived}};
     if (args.values.contains("--runtime")) {
 #if __APPLE__
-      if (args.operation!="launch") throw std::runtime_error("--runtime applies only to macOS profile launch");
+      if (args.operation!="launch" && args.operation!="launcher-launch") throw std::runtime_error("--runtime applies only to macOS profile launch");
       request["runtimeLibrary"]=args.values.at("--runtime");
 #else
       throw std::runtime_error("--runtime applies only to macOS profile launch");
@@ -505,7 +505,7 @@ int Run(const std::vector<std::string>& input)
       if (args.positional.size()!=1) throw std::runtime_error("provide one display name; quote names containing spaces");
       request["name"]=args.positional.front();
     } else if (!args.positional.empty()) throw std::runtime_error("unexpected positional argument");
-    if (!installation && args.operation!="create" && args.operation!="list" && args.operation!="sessions" && args.operation!="catalog-location" && args.operation!="import-sources" && args.operation!="ensure-default" && args.operation!="resolve-default" && args.operation!="installations" && args.operation!="register-installation" && args.operation!="installation-paths")
+    if (!installation && args.operation!="create" && args.operation!="list" && args.operation!="launcher-state" && args.operation!="sessions" && args.operation!="catalog-location" && args.operation!="import-sources" && args.operation!="ensure-default" && args.operation!="resolve-default" && args.operation!="installations" && args.operation!="register-installation" && args.operation!="installation-paths")
       request["id"]=Required(args,"--profile");
     if (args.operation=="installation-paths") Required(args,"--installation");
     if (args.operation=="register-installation") Required(args,"--game");
@@ -513,7 +513,7 @@ int Run(const std::vector<std::string>& input)
       if (!args.permanent || !args.archived) throw std::runtime_error("permanent deletion requires --archived --permanent");
       request["permanent"]=true;
     } else if (args.permanent) throw std::runtime_error("--permanent applies only to delete");
-    if (args.archived && args.operation!="list" && args.operation!="delete" && args.operation!="label")
+    if (args.archived && args.operation!="list" && args.operation!="launcher-state" && args.operation!="delete" && args.operation!="label")
       throw std::runtime_error("--archived applies only to list, label and delete");
     Json selected;
     if (args.operation=="rename" || args.operation=="edit" || args.operation=="label" || args.operation=="archive"

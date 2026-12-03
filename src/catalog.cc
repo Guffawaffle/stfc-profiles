@@ -1192,7 +1192,7 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
     const auto api_version = request["apiVersion"].get<int>();
     const auto operation = request.at("operation").get<std::string>();
     if (request.contains("browser") || request.contains("browserMode")) {
-      if (operation != "launch") Fail("invalid_request", "Browser choices apply only to isolated profile launch.");
+      if (operation != "launch" && operation != "launcher-launch") Fail("invalid_request", "Browser choices apply only to isolated profile launch.");
       BrowserOptions(request);
 #if !__APPLE__
       Fail("platform_unavailable", "Explicit sign-in browser choices are available on macOS only.");
@@ -1305,6 +1305,17 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
 #endif
     }
 
+    if (operation == "launcher-launch") {
+      if (api_version != 2) Fail("api_version", "Launcher operations require catalog API version 2.");
+      if (!request.contains("gameDirectory") && !request.contains("installationId"))
+        Fail("installation_required", "Choose the game installation explicitly before launching.");
+      bool ordinary = false;
+      {
+        Lock catalog(root / ".locks" / "catalog.lock", false, true);
+        ordinary = WindowsUser(Load(root, request.at("id").get<std::string>(), false).metadata);
+      }
+      return (ordinary ? LaunchOrdinary(root, request) : Launch(root, request)).dump();
+    }
     if (operation == "launch" || operation == "launch-ordinary") {
       if (api_version == 1) {
         Lock catalog(root / ".locks" / "catalog.lock", false, true);
@@ -1329,6 +1340,23 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
       const auto entry = DefaultEntry(root, operation == "ensure-default");
       return Json{{"apiVersion", 2}, {"ok", true}, {"profile", entry.public_data},
           {"revision", Discover(root, false, 2)["revision"]}}.dump();
+    }
+    if (operation == "launcher-state") {
+      if (api_version != 2) Fail("api_version", "Launcher operations require catalog API version 2.");
+      auto state = Discover(root, archived, api_version);
+      const auto sessions = Sessions(root);
+      state["sessions"] = sessions.at("sessions");
+      for (const auto& issue : sessions.at("issues")) state["issues"].push_back(issue);
+      for (auto& profile : state["profiles"]) {
+        // Ordinary sessions have no isolated writer receipt. Never report their absence as stopped.
+        std::string activity = profile.at("kind") == "windows-user" ? "ordinary" : "stopped";
+        for (const auto& session : sessions.at("sessions"))
+          if (session.at("id") == profile.at("id")) activity = "running";
+        for (const auto& issue : state.at("issues"))
+          if (issue.value("id", std::string{}) == profile.at("id").get<std::string>()) activity = "unavailable";
+        profile["activity"] = activity;
+      }
+      return state.dump();
     }
     if (operation == "list") return Discover(root, archived, api_version).dump();
     if (operation == "sessions") return Sessions(root).dump();

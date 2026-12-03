@@ -15,6 +15,8 @@ stfc-profiles register-installation "Primary" --game <directory>
 stfc-profiles installation-paths --installation <id>
 stfc-profiles list
 stfc-profiles list --archived
+stfc-profiles launcher-state [--archived] [--json]
+stfc-profiles launcher-launch --profile <id> --game <directory> [--json]
 stfc-profiles create "Science" [--game <directory> | --installation <id>]
 stfc-profiles users [--json] [--approve-elevation]
 stfc-profiles import "Main" --user <Windows-SID> [--game <directory>]
