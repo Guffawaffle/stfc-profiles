@@ -69,6 +69,14 @@ for _, entry in ipairs({
     target_end()
 end
 if is_plat("windows") then
+    target("maintenance-tests")
+        set_kind("binary")
+        set_default(false)
+        add_deps("stfc-profiles-core")
+        add_files("tests/maintenance_test.cc")
+        add_syslinks("user32")
+        set_exceptions("cxx")
+    target_end()
     target("user-import-transfer-tests")
         set_kind("binary")
         add_deps("stfc-profiles", "stfc-profiles-native", {inherit = false})
@@ -103,8 +111,8 @@ if is_plat("windows") then
         set_kind("static")
         set_default(false)
         add_deps("stfc-profiles-core")
-        add_files("adapters/windows_launcher/launcher.cc")
-        add_syslinks("user32", "gdi32")
+        add_files("adapters/windows_launcher/launcher.cc", "adapters/windows_launcher/maintenance.cc")
+        add_syslinks("user32", "gdi32", "comctl32")
         set_exceptions("cxx")
     target_end()
 end

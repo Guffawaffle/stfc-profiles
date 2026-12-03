@@ -799,7 +799,7 @@ Json Run(const Json& request)
     bool active=false;std::unique_ptr<InstallationLease> inspection;
     try {inspection=std::make_unique<InstallationLease>(root,game,false);}
     catch(const CatalogError& error){
-      if(error.Code()!="busy")throw;active=true;
+      if(error.Code()!="busy"&&error.Code()!="maintenance_busy")throw;active=true;
       inspection=std::make_unique<InstallationLease>(root,game,false,true);
     }
     if(inspection->Directory()!=game)

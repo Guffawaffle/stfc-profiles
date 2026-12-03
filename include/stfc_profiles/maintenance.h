@@ -1,0 +1,98 @@
+#pragma once
+
+#include "installation.h"
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace stfc::profiles {
+
+// A row represents a live process from one physical installation, not an entry
+// selected from the catalog. Empty profile_id means an ordinary launch.
+struct MaintenanceSession {
+  std::uint32_t process_id = 0;
+  std::uint64_t started = 0;
+  std::filesystem::path executable, working_directory;
+  std::string profile_id, label;
+  std::vector<std::string> arguments;
+  std::string phase = "running", message;
+  bool reopen = true;
+  std::uint32_t restarted_process_id = 0;
+  std::uint64_t restarted_started = 0;
+};
+struct MaintenancePlan {
+  std::filesystem::path game_directory;
+  std::string physical_identity;
+  std::vector<MaintenanceSession> sessions;
+  std::string phase = "preview", message;
+};
+using MaintenanceProgress = std::function<void(const MaintenancePlan &)>;
+
+// Explicitly confirmed session orchestration. No existing installation updater
+// gains permission to close games merely by acquiring an InstallationLease.
+class MaintenanceCoordinator {
+public:
+  MaintenanceCoordinator(const std::filesystem::path &root, const std::filesystem::path &game_directory);
+  ~MaintenanceCoordinator();
+  MaintenanceCoordinator(MaintenanceCoordinator &&) noexcept;
+  MaintenanceCoordinator &operator=(MaintenanceCoordinator &&) noexcept;
+  MaintenanceCoordinator(const MaintenanceCoordinator &) = delete;
+  MaintenanceCoordinator &operator=(const MaintenanceCoordinator &) = delete;
+  const MaintenancePlan &Plan() const noexcept;
+  // Refresh before confirmation. After Reserve the captured set is immutable.
+  void Refresh();
+  void SetReopen(bool reopen);
+  void Reserve();
+  bool Reserved() const noexcept;
+  const std::string &Authorization() const noexcept;
+  // Release coordination after the worker has finished; retain display results.
+  void Release();
+  void Close(const MaintenanceProgress &progress = {}, const std::atomic_bool *cancel = nullptr,
+             std::chrono::seconds timeout = std::chrono::seconds(60));
+  void WithStoppedInstallation(const std::function<void(const InstallationLease &)> &action,
+                               const MaintenanceProgress &progress = {});
+  void Restart(const MaintenanceProgress &progress = {}, bool retry_failed_only = false);
+  // This is bounded restart intent, not a runnable command line or authority.
+  // A trusted producer must authenticate its transport and reservation owner.
+  std::string ExportPlan() const;
+  void ImportPlan(std::string_view serialized);
+  // Only a producer-authenticated continuation may join a still-live owner's
+  // reservation. The original coordinator must outlive this continuation.
+  void AdoptContinuation(std::string_view authorization);
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Child-only authorization is supplied explicitly by the coordinator's launch
+// adapter. Ordinary startup remains ordinary and never claims profile readiness.
+std::string MaintenanceAuthorizationFromEnvironment();
+#if _WIN32
+std::vector<wchar_t> MaintenanceChildEnvironment(std::string_view authorization);
+#endif
+
+namespace detail {
+// A short admission guard serializes the reservation with new installation
+// admissions. Existing session lifetime leases are separate and can drain.
+class MaintenanceAdmission {
+public:
+  MaintenanceAdmission(const std::filesystem::path &game_directory, std::string_view authorization);
+  ~MaintenanceAdmission();
+
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+#if _WIN32
+std::vector<wchar_t> MaintenanceChildEnvironment(std::string_view authorization);
+void SignalMaintenanceAdmission(std::string_view authorization);
+#endif
+} // namespace detail
+} // namespace stfc::profiles

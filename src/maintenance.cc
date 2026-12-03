@@ -1,0 +1,906 @@
+#include "stfc_profiles/maintenance.h"
+#include "stfc_profiles/catalog.h"
+#include "stfc_profiles/identity.h"
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <set>
+#include <thread>
+#if _WIN32
+#include <Windows.h>
+#include <TlHelp32.h>
+#include <bcrypt.h>
+#include <shellapi.h>
+#include <winternl.h>
+#endif
+
+namespace stfc::profiles {
+namespace {
+namespace fs = std::filesystem;
+using Json = nlohmann::json;
+constexpr std::size_t SessionLimit = 256, PlanLimit = 1024 * 1024;
+[[noreturn]] void Fail(const char *code, std::string message) { throw CatalogError(code, std::move(message)); }
+std::string Utf8(const fs::path &path) {
+  const auto s = path.u8string();
+  return {s.begin(), s.end()};
+}
+fs::path Path(std::string_view s) {
+  if (s.size() > 32768 || s.find('\0') != s.npos)
+    Fail("invalid_maintenance_plan", "Invalid maintenance path.");
+  return fs::u8path(s);
+}
+void Args(const std::vector<std::string> &args, std::string_view id) {
+  if (args.size() > 6 || args.size() % 2)
+    Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
+  std::set<std::string> flags;
+  std::string selected;
+  for (std::size_t i = 0; i < args.size(); i += 2) {
+    const auto &flag = args[i];
+    const auto &value = args[i + 1];
+    if ((flag != "-stfc-profile" && flag != "-ccm" && flag != "-logFile") || !flags.insert(flag).second ||
+        value.empty() || value.size() > 4096 || value.find_first_of("\0\r\n", 0, 3) != value.npos)
+      Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
+    if (flag == "-stfc-profile") {
+      if (!ValidId(value))
+        Fail("maintenance_route_unknown", "The profile launch ID is invalid.");
+      selected = value;
+    }
+  }
+  if (selected != id)
+    Fail("maintenance_route_unknown", "The launch route does not match the admitted profile.");
+}
+#if _WIN32
+struct Handle {
+  HANDLE value = INVALID_HANDLE_VALUE;
+  Handle() = default;
+  explicit Handle(HANDLE v) : value(v) {}
+  ~Handle() {
+    if (value && value != INVALID_HANDLE_VALUE)
+      CloseHandle(value);
+  }
+  Handle(Handle &&h) noexcept : value(h.value) { h.value = INVALID_HANDLE_VALUE; }
+  Handle &operator=(Handle &&h) noexcept {
+    if (this != &h) {
+      if (value && value != INVALID_HANDLE_VALUE)
+        CloseHandle(value);
+      value = h.value;
+      h.value = INVALID_HANDLE_VALUE;
+    }
+    return *this;
+  }
+  explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
+};
+std::uint64_t Started(HANDLE h) {
+  FILETIME a{}, b{}, c{}, d{};
+  if (!GetProcessTimes(h, &a, &b, &c, &d))
+    Fail("process_unobservable", "Could not inspect a game process creation time.");
+  return (static_cast<std::uint64_t>(a.dwHighDateTime) << 32) | a.dwLowDateTime;
+}
+fs::path Image(HANDLE h) {
+  std::wstring s(32768, L'\0');
+  DWORD count = static_cast<DWORD>(s.size());
+  if (!QueryFullProcessImageNameW(h, 0, s.data(), &count))
+    Fail("process_unobservable", "Could not inspect a game executable.");
+  s.resize(count);
+  return fs::canonical(s);
+}
+bool SamePath(const fs::path &a, const fs::path &b) {
+  return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+std::wstring Quote(std::wstring_view s) {
+  std::wstring out = L"\"";
+  std::size_t slashes = 0;
+  for (wchar_t ch : s) {
+    if (ch == L'\\') {
+      ++slashes;
+      continue;
+    }
+    out.append(ch == L'"' ? slashes * 2 + 1 : slashes, L'\\');
+    slashes = 0;
+    out += ch;
+  }
+  out.append(slashes * 2, L'\\');
+  out += L'"';
+  return out;
+}
+std::string Token() {
+  std::array<unsigned char, 32> bytes{};
+  if (BCryptGenRandom(nullptr, bytes.data(), static_cast<ULONG>(bytes.size()), BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+    Fail("random_failed", "Could not reserve installation maintenance.");
+  constexpr char hex[] = "0123456789abcdef";
+  std::string s;
+  for (auto b : bytes) {
+    s += hex[b >> 4];
+    s += hex[b & 15];
+  }
+  return s;
+}
+bool TokenShape(std::string_view s) { return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == s.npos; }
+std::wstring AdmissionEvent(std::string_view authorization, DWORD pid) {
+  return L"Local\\STFCProfilesMaintenanceAdmission-" + std::wstring(authorization.begin(), authorization.end()) + L"-" +
+         std::to_wstring(pid);
+}
+struct Gate {
+  Handle file;
+  bool locked = false;
+  std::string identity;
+  fs::path path;
+  explicit Gate(const fs::path &game) {
+    InstallationLease observation(DefaultCatalogRoot(), game, false, true);
+    identity = observation.PhysicalIdentity();
+    const auto root = DefaultCatalogRoot();
+    fs::create_directories(root / ".locks");
+    path = root / ".locks" / ("maintenance-" + observation.Key() + ".lock");
+    file = Handle(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    FILE_ATTRIBUTE_TAG_INFO attr{};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!file || !GetFileInformationByHandleEx(file.value, FileAttributeTagInfo, &attr, sizeof(attr)) ||
+        !GetFileInformationByHandle(file.value, &info) ||
+        attr.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) || info.nNumberOfLinks != 1)
+      Fail("invalid_path", "Maintenance coordination requires an ordinary singly linked lifecycle file.");
+    std::wstring resolved(32768, L'\0');
+    const auto n = GetFinalPathNameByHandleW(file.value, resolved.data(), static_cast<DWORD>(resolved.size()),
+                                             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!n || n >= resolved.size())
+      Fail("invalid_path", "Could not retain the maintenance lifecycle path.");
+    resolved.resize(n);
+    if (resolved.starts_with(L"\\\\?\\UNC\\"))
+      resolved = L"\\\\" + resolved.substr(8);
+    else if (resolved.starts_with(L"\\\\?\\"))
+      resolved.erase(0, 4);
+    if (!SamePath(fs::path(resolved), path))
+      Fail("root_redirected", "The maintenance lifecycle path was redirected.");
+  }
+  ~Gate() {
+    if (locked) {
+      OVERLAPPED o{};
+      UnlockFileEx(file.value, 0, 1, 0, &o);
+    }
+  }
+  bool Lock(bool exclusive) {
+    OVERLAPPED o{};
+    if (LockFileEx(file.value, LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0), 0, 1, 0, &o)) {
+      locked = true;
+      return true;
+    }
+    if (GetLastError() != ERROR_LOCK_VIOLATION && GetLastError() != ERROR_IO_PENDING)
+      Fail("lock_failed", "Could not acquire installation maintenance access.");
+    return false;
+  }
+  Json Read() {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file.value, &size) || size.QuadPart <= 0 || size.QuadPart > 4096)
+      Fail("maintenance_busy", "The maintenance reservation needs inspection.");
+    LARGE_INTEGER offset{};
+    offset.QuadPart = 1;
+    if (!SetFilePointerEx(file.value, offset, nullptr, FILE_BEGIN))
+      Fail("maintenance_busy", "Could not read maintenance reservation.");
+    std::string text(static_cast<std::size_t>(size.QuadPart) - 1, '\0');
+    DWORD read = 0;
+    if (!ReadFile(file.value, text.data(), static_cast<DWORD>(text.size()), &read, nullptr) || read != text.size())
+      Fail("maintenance_busy", "Could not read maintenance reservation.");
+    try {
+      return Json::parse(text);
+    } catch (...) {
+      Fail("maintenance_busy", "The maintenance reservation needs inspection.");
+    }
+  }
+  void Write(std::string_view token) {
+    Json j{{"schema", 1},
+           {"token", token},
+           {"processId", GetCurrentProcessId()},
+           {"started", Started(GetCurrentProcess())},
+           {"physicalIdentity", identity}};
+    auto text = j.dump();
+    LARGE_INTEGER p{};
+    p.QuadPart = 1;
+    DWORD written = 0;
+    if (!SetFilePointerEx(file.value, p, nullptr, FILE_BEGIN) ||
+        !WriteFile(file.value, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) ||
+        written != text.size() || !SetEndOfFile(file.value) || !FlushFileBuffers(file.value))
+      Fail("write_failed", "Could not publish the maintenance reservation.");
+  }
+  void Authorize(std::string_view token) {
+    if (!TokenShape(token))
+      Fail("maintenance_busy", "Another operation owns this installation.");
+    Handle probe(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    if (!probe)
+      Fail("maintenance_owner_exited", "The maintenance reservation is unavailable.");
+    OVERLAPPED overlap{};
+    if (LockFileEx(probe.value, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlap)) {
+      UnlockFileEx(probe.value, 0, 1, 0, &overlap);
+      Fail("maintenance_owner_exited", "The maintenance reservation has been released.");
+    }
+    if (GetLastError() != ERROR_LOCK_VIOLATION && GetLastError() != ERROR_IO_PENDING)
+      Fail("maintenance_owner_exited", "The maintenance reservation cannot be verified.");
+    const auto j = Read();
+    if (j.value("schema", 0) != 1 || j.value("token", std::string{}) != token ||
+        j.value("physicalIdentity", std::string{}) != identity)
+      Fail("maintenance_busy", "The maintenance authorization does not match this installation.");
+    const auto pid = j.at("processId").get<std::uint32_t>();
+    Handle owner(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid));
+    if (!owner || WaitForSingleObject(owner.value, 0) != WAIT_TIMEOUT ||
+        Started(owner.value) != j.at("started").get<std::uint64_t>())
+      Fail("maintenance_owner_exited", "The maintenance owner is no longer running.");
+  }
+};
+std::wstring RemoteText(HANDLE process, const UNICODE_STRING &text) {
+  if (text.Length % 2 || text.Length > 32766 || text.Length > text.MaximumLength || (text.Length && !text.Buffer))
+    Fail("maintenance_route_unknown", "The game's launch route could not be reconstructed.");
+  std::wstring value(text.Length / 2, L'\0');
+  SIZE_T read = 0;
+  if (text.Length &&
+      (!ReadProcessMemory(process, text.Buffer, value.data(), text.Length, &read) || read != text.Length))
+    Fail("maintenance_route_unknown", "The game's launch route could not be reconstructed.");
+  if (value.find(L'\0') != value.npos)
+    Fail("maintenance_route_unknown", "The game's launch route is invalid.");
+  return value;
+}
+void Route(HANDLE process, MaintenanceSession &row) {
+#if defined(_WIN64)
+  using Query = NTSTATUS(NTAPI *)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+  const auto query =
+      reinterpret_cast<Query>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+  PROCESS_BASIC_INFORMATION basic{};
+  ULONG size = 0;
+  BOOL wow = FALSE;
+  if (!query || !IsWow64Process(process, &wow) || wow ||
+      query(process, ProcessBasicInformation, &basic, sizeof(basic), &size) < 0)
+    Fail("maintenance_route_unknown", "The game's launch route could not be reconstructed.");
+  void *parameters = nullptr;
+  SIZE_T read = 0;
+  if (!ReadProcessMemory(process, reinterpret_cast<const char *>(basic.PebBaseAddress) + 0x20, &parameters,
+                         sizeof(parameters), &read) ||
+      read != sizeof(parameters) || !parameters)
+    Fail("maintenance_route_unknown", "The game's launch route could not be reconstructed.");
+  UNICODE_STRING cwd{}, command{};
+  if (!ReadProcessMemory(process, reinterpret_cast<const char *>(parameters) + 0x38, &cwd, sizeof(cwd), &read) ||
+      read != sizeof(cwd) ||
+      !ReadProcessMemory(process, reinterpret_cast<const char *>(parameters) + 0x70, &command, sizeof(command),
+                         &read) ||
+      read != sizeof(command))
+    Fail("maintenance_route_unknown", "The game's launch route could not be reconstructed.");
+  const auto directory = RemoteText(process, cwd), line = RemoteText(process, command);
+  row.working_directory = fs::canonical(directory);
+  int argc = 0;
+  auto argv = CommandLineToArgvW(line.c_str(), &argc);
+  if (!argv || argc < 1) {
+    if (argv)
+      LocalFree(argv);
+    Fail("maintenance_route_unknown", "The game's launch route is invalid.");
+  }
+  try {
+    if (argc > 7)
+      Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
+    if (!SamePath(fs::canonical(argv[0]), row.executable))
+      Fail("maintenance_route_unknown", "The game's executable route is ambiguous.");
+    for (int i = 1; i < argc; ++i)
+      row.arguments.push_back(Utf8(fs::path(argv[i])));
+  } catch (...) {
+    LocalFree(argv);
+    throw;
+  }
+  LocalFree(argv);
+  for (std::size_t i = 0; i + 1 < row.arguments.size(); i += 2)
+    if (row.arguments[i] == "-stfc-profile")
+      row.profile_id = row.arguments[i + 1];
+  Args(row.arguments, row.profile_id);
+#else
+  Fail("unsupported_platform", "Session maintenance requires a native Windows x64 host.");
+#endif
+}
+std::vector<MaintenanceSession> Inventory(const fs::path &root, const fs::path &game, const std::string &physical) {
+  std::vector<MaintenanceSession> rows;
+  Json catalog =
+      Json::parse(ExecuteCatalogRequest(Json{{"apiVersion", 2}, {"operation", "list"}, {"root", Utf8(root)}}.dump()));
+  Json sessions = Json::parse(
+      ExecuteCatalogRequest(Json{{"apiVersion", 2}, {"operation", "sessions"}, {"root", Utf8(root)}}.dump()));
+  if (!catalog.value("ok", false) || !sessions.value("ok", false))
+    Fail("maintenance_inventory_failed", "The profile catalog could not be inspected.");
+  Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+  PROCESSENTRY32W entry{sizeof(entry)};
+  if (!snapshot || !Process32FirstW(snapshot.value, &entry))
+    Fail("process_unobservable", "Could not enumerate game sessions.");
+  do {
+    if (CompareStringOrdinal(entry.szExeFile, -1, L"prime.exe", -1, TRUE) != CSTR_EQUAL)
+      continue;
+    Handle process(
+        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE,
+                    FALSE, entry.th32ProcessID));
+    if (!process) {
+      if (GetLastError() == ERROR_INVALID_PARAMETER)
+        continue;
+      Fail("process_unobservable", "A game process cannot be inspected. Close it before maintenance.");
+    }
+    if (WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0)
+      continue;
+    const auto image = Image(process.value);
+    InstallationLease observed(root, image.parent_path(), false, true);
+    if (observed.PhysicalIdentity() != physical)
+      continue;
+    if (rows.size() >= SessionLimit)
+      Fail("size_limit", "Too many game sessions for one maintenance operation.");
+    MaintenanceSession row;
+    row.process_id = entry.th32ProcessID;
+    row.started = Started(process.value);
+    row.executable = image;
+    row.label = "Ordinary login";
+    try {
+      Route(process.value, row);
+      if (!SamePath(row.executable, game / "prime.exe"))
+        Fail("maintenance_route_unknown", "The physical installation has a different launch spelling.");
+      if (!row.profile_id.empty()) {
+        bool admitted = false;
+        for (const auto &s : sessions.at("sessions"))
+          if (s.value("id", std::string{}) == row.profile_id && s.value("processId", 0u) == row.process_id &&
+              s.value("started", std::string{}) == std::to_string(row.started) &&
+              s.value("phase", std::string{}) == "ready")
+            admitted = true;
+        if (!admitted)
+          Fail("maintenance_route_unknown", "The named session has not confirmed its profile admission.");
+        bool named = false;
+        for (const auto &p : catalog.at("profiles"))
+          if (p.at("id") == row.profile_id) {
+            row.label = p.at("name").get<std::string>();
+            named = true;
+            break;
+          }
+        if (!named)
+          Fail("maintenance_route_unknown", "The named session's catalog entry is unavailable.");
+      }
+    } catch (const std::exception &) {
+      row.phase = "needs-attention";
+      row.message = "This session's launch route could not be verified. Close it manually before maintenance.";
+      row.arguments.clear();
+      row.working_directory.clear();
+    }
+    if (WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0)
+      continue;
+    rows.push_back(std::move(row));
+  } while (Process32NextW(snapshot.value, &entry));
+  if (GetLastError() != ERROR_NO_MORE_FILES)
+    Fail("process_unobservable", "The game-session snapshot was incomplete.");
+  std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) { return a.process_id < b.process_id; });
+  return rows;
+}
+Handle Captured(const MaintenanceSession &row) {
+  Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, row.process_id));
+  if (!process) {
+    if (GetLastError() == ERROR_INVALID_PARAMETER)
+      return {};
+    Fail("process_unobservable", "A captured game process could not be inspected.");
+  }
+  if (WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0)
+    return {};
+  if (Started(process.value) != row.started || !SamePath(Image(process.value), row.executable))
+    Fail("session_changed", "A captured game identity changed; it will not be closed.");
+  return process;
+}
+struct Closing {
+  DWORD pid;
+  bool requested = false;
+};
+BOOL CALLBACK CloseWindow(HWND window, LPARAM raw) {
+  auto &c = *reinterpret_cast<Closing *>(raw);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(window, &pid);
+  if (pid == c.pid && IsWindowVisible(window) && !GetWindow(window, GW_OWNER))
+    if (PostMessageW(window, WM_CLOSE, 0, 0))
+      c.requested = true;
+  return TRUE;
+}
+#endif
+Json Encode(const MaintenancePlan &p) {
+  Json rows = Json::array();
+  for (const auto &s : p.sessions)
+    rows.push_back({{"processId", s.process_id},
+                    {"started", s.started},
+                    {"executable", Utf8(s.executable)},
+                    {"workingDirectory", Utf8(s.working_directory)},
+                    {"profileId", s.profile_id},
+                    {"label", s.label},
+                    {"arguments", s.arguments},
+                    {"phase", s.phase},
+                    {"message", s.message},
+                    {"reopen", s.reopen},
+                    {"restartedProcessId", s.restarted_process_id},
+                    {"restartedStarted", s.restarted_started}});
+  return {{"schema", "stfc-profiles-maintenance/v1"},
+          {"gameDirectory", Utf8(p.game_directory)},
+          {"physicalIdentity", p.physical_identity},
+          {"sessions", rows},
+          {"phase", p.phase},
+          {"message", p.message}};
+}
+MaintenancePlan Decode(std::string_view text) {
+  if (text.size() > PlanLimit)
+    Fail("size_limit", "The restart plan is too large.");
+  Json j;
+  try {
+    std::vector<std::set<std::string>> keys;
+    j = Json::parse(text, [&](int, Json::parse_event_t event, Json &value) {
+      if (event == Json::parse_event_t::object_start)
+        keys.emplace_back();
+      else if (event == Json::parse_event_t::key && !keys.back().insert(value.get<std::string>()).second)
+        Fail("invalid_maintenance_plan", "The restart plan contains duplicate keys.");
+      else if (event == Json::parse_event_t::object_end)
+        keys.pop_back();
+      return true;
+    });
+  } catch (...) {
+    Fail("invalid_maintenance_plan", "The restart plan is invalid.");
+  }
+  if (j.value("schema", std::string{}) != "stfc-profiles-maintenance/v1" || !j.at("sessions").is_array() ||
+      j.at("sessions").size() > SessionLimit)
+    Fail("invalid_maintenance_plan", "The restart plan is unsupported.");
+  MaintenancePlan p;
+  p.game_directory = Path(j.at("gameDirectory").get<std::string>());
+  p.physical_identity = j.at("physicalIdentity").get<std::string>();
+  p.phase = j.at("phase").get<std::string>();
+  p.message = j.at("message").get<std::string>();
+  if (!p.game_directory.is_absolute() || p.message.size() > 4096 ||
+      (p.phase != "preview" && p.phase != "reserved" && p.phase != "closing" && p.phase != "stopped" &&
+       p.phase != "cancelled" && p.phase != "close-failed" && p.phase != "applying" && p.phase != "applied" &&
+       p.phase != "restarting" && p.phase != "restart-failed" && p.phase != "complete"))
+    Fail("invalid_maintenance_plan", "The restart plan has an invalid phase or installation.");
+  std::set<std::uint32_t> pids;
+  std::set<std::string> ids;
+  for (const auto &a : j.at("sessions")) {
+    if (!a.at("processId").is_number_unsigned() || a.at("processId").get<std::uint64_t>() > UINT32_MAX ||
+        !a.at("started").is_number_unsigned() ||
+        (a.contains("restartedProcessId") && (!a.at("restartedProcessId").is_number_unsigned() ||
+                                              a.at("restartedProcessId").get<std::uint64_t>() > UINT32_MAX)) ||
+        (a.contains("restartedStarted") && !a.at("restartedStarted").is_number_unsigned()))
+      Fail("invalid_maintenance_plan", "The restart plan contains invalid process identity numbers.");
+    MaintenanceSession s;
+    s.process_id = a.at("processId").get<std::uint32_t>();
+    s.started = a.at("started").get<std::uint64_t>();
+    s.executable = Path(a.at("executable").get<std::string>());
+    s.working_directory = Path(a.at("workingDirectory").get<std::string>());
+    s.profile_id = a.at("profileId").get<std::string>();
+    s.label = a.at("label").get<std::string>();
+    s.arguments = a.at("arguments").get<std::vector<std::string>>();
+    s.phase = a.at("phase").get<std::string>();
+    s.message = a.at("message").get<std::string>();
+    s.reopen = a.at("reopen").get<bool>();
+    s.restarted_process_id = a.value("restartedProcessId", 0u);
+    s.restarted_started = a.value("restartedStarted", std::uint64_t{});
+    if (!s.process_id || !s.started || !pids.insert(s.process_id).second ||
+        (!s.profile_id.empty() && (!ValidId(s.profile_id) || !ids.insert(s.profile_id).second)) ||
+        s.label.size() > 512 || s.message.size() > 4096 || !s.executable.is_absolute() ||
+        !s.working_directory.is_absolute() || s.executable.lexically_normal() != p.game_directory / "prime.exe" ||
+        (s.phase != "running" && s.phase != "stopped" && s.phase != "started" && s.phase != "ready" &&
+         s.phase != "restart-failed" && s.phase != "close-failed" && s.phase != "needs-attention" &&
+         s.phase != "closing" && s.phase != "restarting"))
+      Fail("invalid_maintenance_plan", "The restart plan contains an invalid session.");
+    Args(s.arguments, s.profile_id);
+    p.sessions.push_back(std::move(s));
+  }
+  return p;
+}
+} // namespace
+
+struct MaintenanceCoordinator::Impl {
+  fs::path root;
+  MaintenancePlan plan;
+  std::string authorization;
+  bool reserved = false, continuation = false, imported = false;
+  std::unique_ptr<InstallationLease> observation;
+  std::vector<std::unique_ptr<InstallationLease>> working_directory_pins;
+#if _WIN32
+  std::unique_ptr<Gate> gate;
+#endif
+  void Notify(const MaintenanceProgress &cb) {
+    if (cb)
+      cb(plan);
+  }
+};
+MaintenanceCoordinator::MaintenanceCoordinator(const fs::path &root, const fs::path &game)
+    : impl_(std::make_unique<Impl>()) {
+  impl_->root = root;
+  impl_->observation = std::make_unique<InstallationLease>(root, game, false, true);
+  impl_->plan.game_directory = impl_->observation->Directory();
+  impl_->plan.physical_identity = impl_->observation->PhysicalIdentity();
+  Refresh();
+}
+MaintenanceCoordinator::~MaintenanceCoordinator() = default;
+MaintenanceCoordinator::MaintenanceCoordinator(MaintenanceCoordinator &&) noexcept = default;
+MaintenanceCoordinator &MaintenanceCoordinator::operator=(MaintenanceCoordinator &&) noexcept = default;
+const MaintenancePlan &MaintenanceCoordinator::Plan() const noexcept { return impl_->plan; }
+void MaintenanceCoordinator::Refresh() {
+  if (impl_->reserved)
+    Fail("invalid_operation", "A confirmed maintenance plan cannot be refreshed.");
+#if _WIN32
+  impl_->plan.sessions = Inventory(impl_->root, impl_->plan.game_directory, impl_->plan.physical_identity);
+#else
+  Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::SetReopen(bool reopen) {
+  if (impl_->reserved)
+    Fail("invalid_operation", "The restart selection is already confirmed.");
+  for (auto &row : impl_->plan.sessions)
+    row.reopen = reopen;
+}
+bool MaintenanceCoordinator::Reserved() const noexcept { return impl_->reserved; }
+const std::string &MaintenanceCoordinator::Authorization() const noexcept { return impl_->authorization; }
+void MaintenanceCoordinator::Release() {
+  if (impl_->plan.phase == "closing" || impl_->plan.phase == "applying" || impl_->plan.phase == "restarting")
+    Fail("invalid_operation", "Wait for maintenance work to finish before releasing its reservation.");
+#if _WIN32
+  impl_->gate.reset();
+#endif
+  impl_->authorization.clear();
+  impl_->reserved = false;
+  impl_->working_directory_pins.clear();
+}
+void MaintenanceCoordinator::Reserve() {
+#if _WIN32
+  if (impl_->reserved)
+    Fail("invalid_operation", "This maintenance plan is already reserved.");
+  auto gate = std::make_unique<Gate>(impl_->plan.game_directory);
+  if (!gate->Lock(true))
+    Fail("maintenance_busy", "Another maintenance operation owns this installation.");
+  const auto current = Inventory(impl_->root, impl_->plan.game_directory, impl_->plan.physical_identity);
+  if (current.size() != impl_->plan.sessions.size())
+    Fail("sessions_changed", "The running sessions changed. Refresh before confirming.");
+  for (std::size_t i = 0; i < current.size(); ++i) {
+    const auto &a = current[i];
+    const auto &b = impl_->plan.sessions[i];
+    if (a.process_id != b.process_id || a.started != b.started || a.arguments != b.arguments ||
+        a.working_directory != b.working_directory || a.profile_id != b.profile_id)
+      Fail("sessions_changed", "The running sessions changed. Refresh before confirming.");
+    if (a.phase == "needs-attention")
+      Fail("maintenance_route_unknown", a.message);
+  }
+  std::vector<std::unique_ptr<InstallationLease>> pins;
+  for (const auto &row : current)
+    pins.push_back(std::make_unique<InstallationLease>(impl_->root, row.working_directory, false, true));
+  impl_->working_directory_pins = std::move(pins);
+  impl_->authorization = Token();
+  gate->Write(impl_->authorization);
+  impl_->gate = std::move(gate);
+  impl_->reserved = true;
+  impl_->plan.phase = "reserved";
+#else
+  Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::AdoptContinuation(std::string_view authorization) {
+#if _WIN32
+  if (impl_->reserved)
+    Fail("invalid_operation", "The coordinator already owns a reservation.");
+  auto gate = std::make_unique<Gate>(impl_->plan.game_directory);
+  if (gate->Lock(false))
+    Fail("maintenance_owner_exited", "The maintenance reservation is no longer held.");
+  gate->Authorize(authorization);
+  impl_->gate = std::move(gate);
+  impl_->authorization = authorization;
+  impl_->reserved = true;
+  impl_->continuation = true;
+#else
+  Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::Close(const MaintenanceProgress &progress, const std::atomic_bool *cancel,
+                                   std::chrono::seconds timeout) {
+#if _WIN32
+  if (!impl_->reserved || impl_->continuation)
+    Fail("invalid_operation", "Only a confirmed maintenance owner may close sessions.");
+  impl_->plan.phase = "closing";
+  impl_->Notify(progress);
+  std::vector<Handle> captured;
+  captured.reserve(impl_->plan.sessions.size());
+  for (auto &row : impl_->plan.sessions) {
+    if (cancel && cancel->load()) {
+      impl_->plan.phase = "cancelled";
+      impl_->Notify(progress);
+      return;
+    }
+    auto process = Captured(row);
+    if (!process) {
+      row.phase = "stopped";
+      captured.emplace_back();
+      impl_->Notify(progress);
+      continue;
+    }
+    Closing closing{row.process_id};
+    EnumWindows(CloseWindow, reinterpret_cast<LPARAM>(&closing));
+    row.phase = closing.requested ? "closing" : "close-failed";
+    if (!closing.requested)
+      row.message = "The game has no available window to request a normal close. Close it manually.";
+    captured.push_back(std::move(process));
+    impl_->Notify(progress);
+  }
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (true) {
+    bool active = false;
+    for (std::size_t i = 0; i < captured.size(); ++i) {
+      auto &row = impl_->plan.sessions[i];
+      if (captured[i] && WaitForSingleObject(captured[i].value, 0) == WAIT_TIMEOUT)
+        active = true;
+      else if (row.phase != "stopped") {
+        row.phase = "stopped";
+        row.message.clear();
+        impl_->Notify(progress);
+      }
+    }
+    if (!active) {
+      impl_->plan.phase = "stopped";
+      impl_->Notify(progress);
+      return;
+    }
+    if (cancel && cancel->load()) {
+      impl_->plan.phase = "cancelled";
+      impl_->Notify(progress);
+      return;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      impl_->plan.phase = "close-failed";
+      impl_->plan.message = "Some games are still running. Close them, then retry. Nothing was installed.";
+      impl_->Notify(progress);
+      Fail("sessions_running", impl_->plan.message);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  }
+#else
+  Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::WithStoppedInstallation(const std::function<void(const InstallationLease &)> &action,
+                                                     const MaintenanceProgress &progress) {
+  if (!impl_->reserved)
+    Fail("invalid_operation", "The maintenance plan is not confirmed.");
+#if _WIN32
+  if (!Inventory(impl_->root, impl_->plan.game_directory, impl_->plan.physical_identity).empty())
+    Fail("sessions_running", "Close every game using this installation before applying maintenance.");
+  InstallationLease lease(impl_->root, impl_->plan.game_directory, true, false, impl_->authorization);
+  CheckInstallationReady(impl_->root, impl_->plan.game_directory);
+  if (!Inventory(impl_->root, impl_->plan.game_directory, impl_->plan.physical_identity).empty())
+    Fail("sessions_running", "A game started before maintenance acquired exclusive access.");
+  impl_->plan.phase = "applying";
+  impl_->Notify(progress);
+  action(lease);
+  impl_->plan.phase = "applied";
+  impl_->Notify(progress);
+#else
+  Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::Restart(const MaintenanceProgress &progress, bool retry_failed_only) {
+#if _WIN32
+  if (!impl_->reserved)
+    Fail("invalid_operation", "The maintenance plan is not confirmed.");
+  impl_->gate->Authorize(impl_->authorization);
+  impl_->plan.phase = "restarting";
+  impl_->Notify(progress);
+  for (auto &row : impl_->plan.sessions) {
+    if (!row.reopen || row.phase == "started" || row.phase == "ready" ||
+        (retry_failed_only && row.phase != "restart-failed"))
+      continue;
+    // A producer continuation cannot outlive the controller that authorized it.
+    // Loss of the reservation stops the whole queue, rather than becoming one
+    // failed row followed by more attempted launches.
+    impl_->gate->Authorize(impl_->authorization);
+    try {
+      if (row.restarted_process_id) {
+        Handle child(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, row.restarted_process_id));
+        if (child && WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT) {
+          if (!row.restarted_started || Started(child.value) == row.restarted_started) {
+            row.message = "The previous launch is still running. Inspect it before retrying.";
+            continue;
+          }
+        } else if (!child && GetLastError() != ERROR_INVALID_PARAMETER)
+          Fail("process_unobservable", "The previous launch cannot be inspected safely.");
+        row.restarted_process_id = 0;
+        row.restarted_started = 0;
+      }
+      if (Captured(row)) {
+        row.message = "The original session is still running.";
+        continue;
+      }
+      row.phase = "restarting";
+      row.message.clear();
+      impl_->Notify(progress);
+      Args(row.arguments, row.profile_id);
+      if (!row.profile_id.empty()) {
+        const auto result = Json::parse(ExecuteCatalogRequest(Json{
+            {"apiVersion", 2},
+            {"operation", "launcher-launch"},
+            {"root", Utf8(impl_->root)},
+            {"id", row.profile_id},
+            {"gameDirectory", Utf8(impl_->plan.game_directory)},
+            {"maintenanceAuthorization", impl_->authorization},
+            {"maintenanceArguments", row.arguments},
+            {"maintenanceWorkingDirectory",
+             Utf8(row.working_directory)}}.dump()));
+        row.restarted_process_id = result.value("processId", 0u);
+        if (row.restarted_process_id) {
+          Handle child(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, row.restarted_process_id));
+          if (child)
+            row.restarted_started = Started(child.value);
+        }
+        if (!result.value("ok", false))
+          Fail("restart_failed", result.at("error").value("message", std::string{"Profile launch failed."}));
+        row.phase = "ready";
+      } else {
+        InstallationLease lease(impl_->root, impl_->plan.game_directory, false, false, impl_->authorization);
+        CheckInstallationReady(impl_->root, impl_->plan.game_directory);
+        if (!SamePath(fs::canonical(impl_->plan.game_directory / "prime.exe"), row.executable))
+          Fail("installation_changed", "The restart executable route changed.");
+        std::wstring command = Quote(row.executable.native());
+        for (const auto &a : row.arguments)
+          command += L" " + Quote(Path(a).native());
+        auto environment = detail::MaintenanceChildEnvironment(impl_->authorization);
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION child{};
+        if (!CreateProcessW(row.executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, environment.data(),
+                            row.working_directory.c_str(), &startup, &child))
+          Fail("launch_failed", "Windows could not restart the ordinary session.");
+        Handle process(child.hProcess), thread(child.hThread);
+        row.restarted_process_id = child.dwProcessId;
+        row.restarted_started = Started(process.value);
+        Handle admitted(
+            CreateEventW(nullptr, TRUE, FALSE, AdmissionEvent(impl_->authorization, child.dwProcessId).c_str()));
+        if (!admitted || GetLastError() == ERROR_ALREADY_EXISTS) {
+          TerminateProcess(process.value, 190);
+          Fail("launch_failed", "Could not bind ordinary startup admission.");
+        }
+        if (ResumeThread(thread.value) == static_cast<DWORD>(-1)) {
+          TerminateProcess(process.value, 190);
+          Fail("launch_failed", "Could not resume the ordinary session.");
+        }
+        HANDLE wait[]{admitted.value, process.value};
+        const auto outcome = WaitForMultipleObjects(2, wait, FALSE, 60000);
+        if (outcome != WAIT_OBJECT_0)
+          Fail("ordinary_startup_unconfirmed",
+               outcome == WAIT_OBJECT_0 + 1
+                   ? "The ordinary game exited during startup."
+                   : "The ordinary game did not confirm installation admission. Inspect it before retrying.");
+        row.phase = "started";
+      }
+    } catch (const std::exception &error) {
+      row.phase = "restart-failed";
+      row.message = error.what();
+    }
+    impl_->Notify(progress);
+  }
+  impl_->plan.phase = std::any_of(impl_->plan.sessions.begin(), impl_->plan.sessions.end(),
+                                  [](const auto &r) { return r.phase == "restart-failed"; })
+                          ? "restart-failed"
+                          : "complete";
+  impl_->Notify(progress);
+#else
+  Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
+#endif
+}
+std::string MaintenanceCoordinator::ExportPlan() const {
+  auto text = Encode(impl_->plan).dump();
+  if (text.size() > PlanLimit)
+    Fail("size_limit", "The restart plan is too large.");
+  return text;
+}
+void MaintenanceCoordinator::ImportPlan(std::string_view serialized) {
+  auto plan = Decode(serialized);
+  if (plan.game_directory != impl_->plan.game_directory || plan.physical_identity != impl_->plan.physical_identity)
+    Fail("installation_changed", "The restart plan belongs to a different installation.");
+  if (impl_->reserved && (!impl_->continuation || impl_->imported)) {
+    if (plan.sessions.size() != impl_->plan.sessions.size())
+      Fail("invalid_maintenance_plan", "The confirmed restart targets changed.");
+    for (std::size_t i = 0; i < plan.sessions.size(); ++i) {
+      const auto &a = plan.sessions[i];
+      const auto &b = impl_->plan.sessions[i];
+      if (a.process_id != b.process_id || a.started != b.started || a.executable != b.executable ||
+          a.working_directory != b.working_directory || a.arguments != b.arguments || a.profile_id != b.profile_id ||
+          a.reopen != b.reopen || a.label != b.label)
+        Fail("invalid_maintenance_plan", "The confirmed restart targets changed.");
+    }
+  }
+  if (impl_->reserved && impl_->continuation && !impl_->imported) {
+    std::vector<std::unique_ptr<InstallationLease>> pins;
+    for (const auto &row : plan.sessions)
+      pins.push_back(std::make_unique<InstallationLease>(impl_->root, row.working_directory, false, true));
+    impl_->working_directory_pins = std::move(pins);
+  }
+  impl_->plan = std::move(plan);
+  impl_->imported = true;
+}
+std::string MaintenanceAuthorizationFromEnvironment() {
+#if _WIN32
+  wchar_t text[65]{};
+  const auto n = GetEnvironmentVariableW(L"STFC_PROFILES_MAINTENANCE_TOKEN", text, 65);
+  if (!n)
+    return {};
+  if (n != 64)
+    Fail("maintenance_busy", "The launch maintenance authorization is invalid.");
+  std::string token;
+  for (DWORD i = 0; i < n; ++i) {
+    if (text[i] > 127)
+      Fail("maintenance_busy", "The launch maintenance authorization is invalid.");
+    token += static_cast<char>(text[i]);
+  }
+  if (!TokenShape(token))
+    Fail("maintenance_busy", "The launch maintenance authorization is invalid.");
+  return token;
+#else
+  return {};
+#endif
+}
+namespace detail {
+struct MaintenanceAdmission::Impl {
+#if _WIN32
+  std::unique_ptr<Gate> gate;
+#endif
+};
+MaintenanceAdmission::MaintenanceAdmission(const fs::path &game, std::string_view authorization)
+    : impl_(std::make_unique<Impl>()) {
+#if _WIN32
+  impl_->gate = std::make_unique<Gate>(game);
+  if (!impl_->gate->Lock(false))
+    impl_->gate->Authorize(authorization);
+  else if (!authorization.empty())
+    Fail("maintenance_owner_exited", "The maintenance reservation has ended. Launch normally when ready.");
+#else
+  if (!authorization.empty())
+    Fail("unsupported_platform", "Maintenance authorization is not supported on this platform.");
+#endif
+}
+MaintenanceAdmission::~MaintenanceAdmission() = default;
+#if _WIN32
+void SignalMaintenanceAdmission(std::string_view authorization) {
+  if (!TokenShape(authorization))
+    return;
+  Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, AdmissionEvent(authorization, GetCurrentProcessId()).c_str()));
+  if (event)
+    SetEvent(event.value);
+}
+std::vector<wchar_t> MaintenanceChildEnvironment(std::string_view authorization) {
+  if (!authorization.empty() && !TokenShape(authorization))
+    Fail("maintenance_busy", "Invalid child maintenance authorization.");
+  auto source = GetEnvironmentStringsW();
+  if (!source)
+    Fail("launch_failed", "Could not prepare the child environment.");
+  std::vector<std::wstring> rows;
+  try {
+    for (const wchar_t *p = source; *p; p += wcslen(p) + 1) {
+      std::wstring row(p);
+      if (row.size() > 32768 || rows.size() > 32768)
+        Fail("size_limit", "The child environment is too large.");
+      const auto equal = row.find(L'=', row.starts_with(L"=") ? 1 : 0);
+      if (equal != row.npos && CompareStringOrdinal(row.c_str(), static_cast<int>(equal),
+                                                    L"STFC_PROFILES_MAINTENANCE_TOKEN", -1, TRUE) == CSTR_EQUAL)
+        continue;
+      rows.push_back(std::move(row));
+    }
+  } catch (...) {
+    FreeEnvironmentStringsW(source);
+    throw;
+  }
+  FreeEnvironmentStringsW(source);
+  if (!authorization.empty())
+    rows.push_back(L"STFC_PROFILES_MAINTENANCE_TOKEN=" + std::wstring(authorization.begin(), authorization.end()));
+  std::sort(rows.begin(), rows.end(), [](const auto &a, const auto &b) {
+    return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+  });
+  std::vector<wchar_t> out;
+  for (const auto &row : rows) {
+    out.insert(out.end(), row.begin(), row.end());
+    out.push_back(0);
+  }
+  out.push_back(0);
+  if (out.size() > 1024 * 1024)
+    Fail("size_limit", "The child environment is too large.");
+  return out;
+}
+#endif
+} // namespace detail
+#if _WIN32
+std::vector<wchar_t> MaintenanceChildEnvironment(std::string_view authorization) {
+  return detail::MaintenanceChildEnvironment(authorization);
+}
+#endif
+} // namespace stfc::profiles

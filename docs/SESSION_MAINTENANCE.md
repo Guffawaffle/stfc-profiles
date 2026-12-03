@@ -1,0 +1,78 @@
+# Installation session maintenance
+
+One maintenance operation coordinates the running sessions of one physical
+installation. A session is an exact process identity, not a saved profile entry.
+The snapshot includes named sessions and ordinary Windows launches, including
+their supported configuration route and working directory. Saved profiles that
+were not running are never added to a restart plan.
+
+This is an explicitly confirmed operation. Existing game update and recovery
+requests retain their stopped-installation requirement and never close a game
+merely to acquire access. A producer presents the captured sessions, then calls
+`Reserve` only after the player confirms which sessions will close and whether
+to reopen them. The producer must accept the full plan before an initiating game
+exits. Any change to the session set before reservation requires a refreshed
+confirmation.
+
+`MaintenanceCoordinator` owns the inventory, reservation, normal close requests,
+stopped-installation callback and sequential restart queue. The producer owns
+the action executed while installation access is exclusive: for example, the
+community mod's signed payload verification and replacement. Profile and game
+updaters share the same session coordination rather than implementing their own
+lists of games to close.
+
+## Coordination and failure behavior
+
+The pending maintenance gate is separate from session lifetime installation
+leases. Acquiring the gate excludes competing maintenance and new coordinated
+admissions while allowing already admitted sessions to drain. Normal close
+requests target only the captured PID, creation time and executable. A close
+timeout never forces termination and never counts a still-running game as
+stopped. A new or uninspectable game remains a blocker at the final process and
+exclusive-installation checks.
+
+Working directories and their ancestor namespaces remain pinned through the
+operation, preserving relative `-ccm` routes. Only `-stfc-profile`, `-ccm` and
+`-logFile` operands are retained. Unknown or unobservable launch routes produce
+a generic needs-attention row before closure; raw unsupported arguments are
+not retained in plans or errors. No preferences, browser data or account identity
+are inspected.
+
+Named relaunches use the captured immutable ID and explicit original
+installation, not a possibly changed next-launch preference. Ordinary launches
+remain ordinary. Their installation admission is confirmed through a private
+child event; this does not claim isolated profile readiness. The queue starts
+one session at a time. Successful rows are retained on partial failure, and
+retrying failed rows refuses to duplicate a prior child that is still live.
+
+The results window can retain its display after `Release` ends the reservation.
+Failed restarts retain the reservation until retry or explicit window closure.
+Closing the owner invalidates any continuation; every queued launch checks that
+the exclusive maintenance gate and its exact owning process are still live.
+
+## Producer handoff after an update
+
+Plans use the bounded `stfc-profiles-maintenance/v1` schema. A serialized plan
+contains restart intent and progress, not authority to act. A trusted producer
+must authenticate the transport and bind it to the exact installation, new
+runtime, parent and child processes before using `AdoptContinuation` and
+`ImportPlan`. The original coordinator stays alive while the new installed host
+restarts sessions. Imported progress cannot change confirmed targets, arguments,
+working directories or reopen selection.
+
+Continuation authorization is installation-specific and tied to a live
+reservation owner. Only explicitly admitted child environments receive it;
+ordinary installation admission does not infer authority from an environment
+variable. Producer bootstrap code reads that child input explicitly and passes
+it to `InstallationLease` and, for named sessions, `SessionLease`.
+
+## Current validation boundary
+
+The Windows implementation has disposable native fixtures covering twelve
+synthetic named sessions plus one ordinary launch, custom ordinary configuration
+and working directory preservation, contention, immutable plans, graceful close,
+stopped callbacks, continuation, ordinary startup admission and duplicate retry
+prevention. These tests do not use or copy real account preferences. Live product
+smoke and signed update qualification remain separate evidence. macOS explicitly
+refuses this operation until its native process and lifecycle adapter is
+implemented and qualified.

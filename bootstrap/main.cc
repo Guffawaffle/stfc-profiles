@@ -4,6 +4,7 @@
 #include "stfc_profiles/prefs_store.h"
 #include "stfc_profiles/session.h"
 #include "stfc_profiles/installation.h"
+#include "stfc_profiles/maintenance.h"
 #include <spud/detour.h>
 #include <cstdio>
 #include <cstdlib>
@@ -82,7 +83,8 @@ int InitHook(auto original,const char* name)
 {
   try {
     const auto root=stfc::profiles::DefaultCatalogRoot();
-    session=std::make_unique<stfc::profiles::SessionLease>(root,requested_id);
+    session=std::make_unique<stfc::profiles::SessionLease>(root,requested_id,
+        stfc::profiles::MaintenanceAuthorizationFromEnvironment());
     const auto directory=session->Directory();
     const bool initialized=std::filesystem::exists(directory/"player_prefs.bin.initialized");
     const bool exists=std::filesystem::exists(directory/"player_prefs.bin");
@@ -111,7 +113,8 @@ void Initialize()
     const auto directory=std::filesystem::canonical(path.data()).parent_path();
 #endif
     const auto root=stfc::profiles::DefaultCatalogRoot();
-    installation=std::make_unique<stfc::profiles::InstallationLease>(root,directory,false);
+    installation=std::make_unique<stfc::profiles::InstallationLease>(root,directory,false,false,
+        stfc::profiles::MaintenanceAuthorizationFromEnvironment());
     stfc::profiles::CheckInstallationReady(root,directory);
     Parse();
     if (requested_id.empty()) return;

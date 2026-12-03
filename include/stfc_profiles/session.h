@@ -12,7 +12,8 @@ namespace stfc::profiles {
 // lease validates catalog admission and publishes a verified process identity.
 class SessionLease {
 public:
-  SessionLease(const std::filesystem::path& root, std::string_view id);
+  SessionLease(const std::filesystem::path& root, std::string_view id,
+               std::string_view maintenance_authorization = {});
   ~SessionLease();
   SessionLease(SessionLease&&) noexcept;
   SessionLease& operator=(SessionLease&&) noexcept;

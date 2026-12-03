@@ -6,6 +6,7 @@
 #include "stfc_profiles/prefs_store.h"
 #include "stfc_profiles/user_import.h"
 #include "stfc_profiles/profile_label.h"
+#include "stfc_profiles/maintenance.h"
 #include "prefs_crypto.h"
 #include "catalog_error.h"
 #include <nlohmann/json.hpp>
@@ -821,14 +822,16 @@ Json LaunchOrdinary(const fs::path& root, const Json& request)
     Fail("duplicate_default", "The selected Windows setup is not the catalog's Default descriptor.");
   const auto game = Path(SelectedGame(root, request, entry.metadata));
   if (game.empty()) Fail("installation_required", "Choose a game installation or save a preferred installation for Default.");
-  InstallationLease installation(root, game, false);
+  const auto authorization = request.value("maintenanceAuthorization", std::string{});
+  InstallationLease installation(root, game, false, false, authorization);
   InstallationReady(root, game);
   const auto executable = fs::canonical(game / "prime.exe");
   Plain(executable, false);
   std::wstring command = Quote(executable.native());
+  auto environment = detail::MaintenanceChildEnvironment(authorization);
   STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                      CREATE_SUSPENDED, nullptr, game.c_str(), &startup, &process))
+                      CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(), game.c_str(), &startup, &process))
     Fail("launch_failed", "Windows could not start the selected game executable.");
   Json identity;
   try {
@@ -877,7 +880,8 @@ Json Launch(const fs::path& root, const Json& request)
     Isolated(entry.metadata); profile = entry.public_data;
     const auto game = Path(SelectedGame(root, request, entry.metadata));
     if (game.empty()) Fail("installation_required", "Choose a game installation with --game or save a preferred installation.");
-    installation = std::make_unique<InstallationLease>(root, game, false);
+    const auto authorization = request.value("maintenanceAuthorization", std::string{});
+    installation = std::make_unique<InstallationLease>(root, game, false, false, authorization);
     InstallationReady(root, game);
     // Hosts currently resolve the OS-user root, so a caller cannot accidentally
     // request a disposable catalog while the game opens a real account store.
@@ -908,9 +912,30 @@ Json Launch(const fs::path& root, const Json& request)
     if (log_status.type() != fs::file_type::not_found) Plain(log, false);
     std::wstring command = Quote(executable.native()) + L" -stfc-profile " + Path(id).native()
         + L" -logFile " + Quote(log.native());
+    auto working_directory = game;
+    if (request.contains("maintenanceArguments") || request.contains("maintenanceWorkingDirectory")) {
+      if (authorization.empty()) Fail("maintenance_busy", "A restart route requires explicit maintenance authorization.");
+      command = Quote(executable.native());
+      const auto arguments = request.at("maintenanceArguments").get<std::vector<std::string>>();
+      if (arguments.size() > 6 || arguments.size() % 2) Fail("invalid_request", "Invalid maintenance launch arguments.");
+      bool selected = false; std::set<std::string> flags;
+      for (std::size_t i = 0; i < arguments.size(); i += 2) {
+        const auto& flag = arguments[i]; const auto& value = arguments[i + 1];
+        if ((flag != "-stfc-profile" && flag != "-ccm" && flag != "-logFile") || !flags.insert(flag).second
+            || value.empty() || value.size() > 4096 || value.find_first_of("\0\r\n", 0, 3) != value.npos)
+          Fail("invalid_request", "Invalid maintenance launch arguments.");
+        if (flag == "-stfc-profile") { if (value != id) Fail("invalid_request", "The maintenance profile ID changed."); selected = true; }
+        command += L" " + Quote(Path(flag).native()) + L" " + Quote(Path(value).native());
+      }
+      if (!selected) Fail("invalid_request", "The maintenance launch lost its profile ID.");
+      working_directory = Path(request.at("maintenanceWorkingDirectory").get<std::string>());
+      if (!working_directory.is_absolute()) Fail("invalid_request", "A maintenance working directory must be absolute.");
+      Plain(working_directory, true);
+    }
+    auto environment = detail::MaintenanceChildEnvironment(authorization);
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                        CREATE_SUSPENDED, nullptr, game.c_str(), &startup, &process))
+                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(), working_directory.c_str(), &startup, &process))
       Fail("launch_failed", "Windows could not start the selected game executable.");
     try {
       identity = Process(process.dwProcessId, "launch.suspended-child");
@@ -1015,7 +1040,8 @@ struct InstallationLease::Impl {
   std::vector<std::unique_ptr<InstallationDirectoryPin>> directory_pins;
 #endif
 };
-InstallationLease::InstallationLease(const fs::path& requested, const fs::path& game, bool exclusive, bool observation_only)
+InstallationLease::InstallationLease(const fs::path& requested, const fs::path& game, bool exclusive, bool observation_only,
+                                     std::string_view maintenance_authorization)
   : impl_(std::make_unique<Impl>())
 {
   impl_->root = CatalogRoot(requested);
@@ -1070,6 +1096,7 @@ InstallationLease::InstallationLease(const fs::path& requested, const fs::path& 
   // Status observes an active mutation without claiming its coordination lock.
   // Its directory handles still retain the selected namespace through the read.
   if (observation_only) return;
+  detail::MaintenanceAdmission maintenance(impl_->directory, maintenance_authorization);
   // Installation identity is independent of a caller's profile catalog root.
   // Only lifecycle files are touched here; no other catalog is discovered.
   const auto shared_root = DefaultCatalogRoot();
@@ -1083,6 +1110,9 @@ InstallationLease::InstallationLease(const fs::path& requested, const fs::path& 
   // Preserve the expected neutral spelling until the actual acquired handle is
   // checked. Canonicalizing a virtualized child directory could hide redirection.
   impl_->access = Lock(lock_root / ("install-" + impl_->key + ".lock"), !exclusive);
+#if _WIN32
+  if (!exclusive && !maintenance_authorization.empty()) detail::SignalMaintenanceAdmission(maintenance_authorization);
+#endif
 }
 InstallationLease::~InstallationLease() = default;
 InstallationLease::InstallationLease(InstallationLease&&) noexcept = default;
@@ -1097,7 +1127,7 @@ struct SessionLease::Impl {
   std::unique_ptr<InstallationLease> installation;
   bool initialized = false;
 };
-SessionLease::SessionLease(const fs::path& requested, std::string_view id) : impl_(std::make_unique<Impl>())
+SessionLease::SessionLease(const fs::path& requested, std::string_view id, std::string_view maintenance_authorization) : impl_(std::make_unique<Impl>())
 {
   ValidateId(id); impl_->root = CatalogRoot(requested); impl_->id = id;
   Lock catalog(impl_->root / ".locks" / "catalog.lock", false, true);
@@ -1107,7 +1137,7 @@ SessionLease::SessionLease(const fs::path& requested, std::string_view id) : imp
   impl_->directory = entry.directory; impl_->initialized = entry.metadata["preferencesInitialized"];
   impl_->identity = Process(CurrentPid(), "session.acquire.self");
   impl_->installation = std::make_unique<InstallationLease>(impl_->root,
-      Path(impl_->identity.at("executable").get<std::string>()).parent_path(), false);
+      Path(impl_->identity.at("executable").get<std::string>()).parent_path(), false, false, maintenance_authorization);
 #if _WIN32
   const auto executable = Path(impl_->identity.at("executable").get<std::string>());
   if (CompareStringOrdinal(executable.filename().c_str(), -1, L"prime.exe", -1, TRUE) == CSTR_EQUAL)

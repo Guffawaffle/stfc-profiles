@@ -15,7 +15,7 @@ class InstallationLease {
 public:
   InstallationLease(const std::filesystem::path& root,
                     const std::filesystem::path& gameDirectory, bool exclusive,
-                    bool observation_only = false);
+                    bool observation_only = false, std::string_view maintenance_authorization = {});
   ~InstallationLease();
   InstallationLease(InstallationLease&&) noexcept;
   InstallationLease& operator=(InstallationLease&&) noexcept;
