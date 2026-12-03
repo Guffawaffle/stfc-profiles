@@ -45,6 +45,11 @@ child event; this does not claim isolated profile readiness. The queue starts
 one session at a time. Successful rows are retained on partial failure, and
 retrying failed rows refuses to duplicate a prior child that is still live.
 
+After a failed operation, the explicit `Reopen stopped sessions` recovery action
+can select stopped targets even if automatic reopening was originally unchecked.
+This changes the reopening choice for those captured targets; it never adds saved
+profiles or duplicates a session that is already running.
+
 The results window can retain its display after `Release` ends the reservation.
 Failed restarts retain the reservation until retry or explicit window closure.
 Closing the owner invalidates any continuation; every queued launch checks that

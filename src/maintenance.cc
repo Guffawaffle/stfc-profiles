@@ -527,6 +527,24 @@ void MaintenanceCoordinator::SetReopen(bool reopen) {
 }
 bool MaintenanceCoordinator::Reserved() const noexcept { return impl_->reserved; }
 const std::string &MaintenanceCoordinator::Authorization() const noexcept { return impl_->authorization; }
+void MaintenanceCoordinator::SelectStoppedForReopen() {
+#if _WIN32
+  if (!impl_->reserved || impl_->continuation)
+    Fail("invalid_operation", "Only the confirmed owner can select stopped sessions for recovery.");
+  impl_->gate->Authorize(impl_->authorization);
+  for (auto &row : impl_->plan.sessions) {
+    if (row.phase == "started" || row.phase == "ready" || row.restarted_process_id)
+      continue;
+    if (!Captured(row)) {
+      row.reopen = true;
+      row.phase = "stopped";
+      row.message.clear();
+    }
+  }
+#else
+  Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
+#endif
+}
 void MaintenanceCoordinator::Release() {
   if (impl_->plan.phase == "closing" || impl_->plan.phase == "applying" || impl_->plan.phase == "restarting")
     Fail("invalid_operation", "Wait for maintenance work to finish before releasing its reservation.");

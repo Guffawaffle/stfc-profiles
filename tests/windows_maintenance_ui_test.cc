@@ -64,6 +64,10 @@ void MaintenanceCoordinator::Refresh() { Worker(); }
 void MaintenanceCoordinator::SetReopen(bool reopen) {
   Worker(); for (auto& session : impl_->plan.sessions) session.reopen = reopen;
 }
+void MaintenanceCoordinator::SelectStoppedForReopen() {
+  Worker(); for (auto& session : impl_->plan.sessions)
+    if (session.phase == "stopped") session.reopen = true;
+}
 void MaintenanceCoordinator::Reserve() {
   Worker(); Require(!impl_->reserved, "view reserved twice"); impl_->reserved = true; ++reservations;
 }
@@ -92,6 +96,7 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& report, bool fai
   Worker(); impl_->plan.phase = "restarting";
   if (failed_only) ++retries;
   for (auto& session : impl_->plan.sessions) {
+    if (!session.reopen) continue;
     if (failed_only && session.phase != "restart-failed") continue;
     if (!failed_only && session.phase != "stopped" && session.phase != "restart-failed") continue;
     if (!failed_only && session.process_id == 105) { session.phase = "restart-failed"; session.message = "Synthetic launch failure"; }
@@ -113,11 +118,14 @@ int main(int argc, char** argv) try {
   ui_thread = GetCurrentThreadId();
   WindowsMaintenanceOptions options; options.update = true; options.target_label = "fixture";
   options.accepted = [&](const MaintenancePlan& plan, bool reopen) {
-    Worker(); Require(plan.sessions.size() == 13 && reopen == (mode != "no-reopen"), "acceptance did not receive captured mixed session plan");
+    Worker(); Require(plan.sessions.size() == 13 && reopen == !mode.starts_with("no-reopen"), "acceptance did not receive captured mixed session plan");
     ++accepted;
     if (mode == "acceptance-failure") throw std::runtime_error("Synthetic handoff refusal");
   };
-  options.apply = [&](const InstallationLease&) { Worker(); ++applies; };
+  options.apply = [&](const InstallationLease&) {
+    Worker(); ++applies;
+    if (mode == "no-reopen-apply-failure") throw std::runtime_error("Synthetic apply refusal");
+  };
   options.after_apply = [&](MaintenanceCoordinator&, const MaintenanceProgress&) { Worker(); ++finalized; };
   options.restart = [&](MaintenanceCoordinator& coordinator, const MaintenanceProgress& report, bool failed_only) {
     Worker(); coordinator.Restart(report, failed_only);
@@ -134,7 +142,7 @@ int main(int argc, char** argv) try {
         "summary did not include the ordinary session");
     Require(Text(action) == L"Update and restart 13", "confirmation did not disclose total affected sessions");
     if (mode == "cancel") { SendMessageW(GetDlgItem(window, 207), BM_CLICK, 0, 0); return; }
-    if (mode == "no-reopen") {
+    if (mode.starts_with("no-reopen")) {
       SendMessageW(GetDlgItem(window, 205), BM_SETCHECK, BST_UNCHECKED, 0);
       SendMessageW(window, WM_COMMAND, 205, reinterpret_cast<LPARAM>(GetDlgItem(window, 205)));
       Require(Text(action) == L"Close sessions and update", "unchecked reopen kept a restart promise");
@@ -148,6 +156,17 @@ int main(int argc, char** argv) try {
       Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && Text(GetDlgItem(window, 203)).find(L"Synthetic continuation loss") != std::wstring::npos; });
       Require(!IsWindowEnabled(action), "lost continuation offered stale-plan retry");
       Require(starts == 12 && retries == 0 && applies == 1, "lost continuation retried launches");
+    } else if (mode == "no-reopen-apply-failure") {
+      Wait([&] { return IsWindowEnabled(action) && Text(action) == L"Reopen stopped sessions"; });
+      Require(starts == 0 && applies == 1 && finalized == 0, "failed update changed reopen selection implicitly");
+      SendMessageW(action, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(action) && Text(action) == L"Retry failed sessions"; });
+      Require(starts == 12, "explicit recovery did not reopen stopped sessions after the prior no-reopen choice");
+      SendMessageW(action, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && starts == 13; });
+      Require(applies == 1 && finalized == 0 && retries == 1, "recovery repeated a refused update");
+      Require(Text(GetDlgItem(window, 203)).find(L"not installed") != std::wstring::npos,
+          "recovery claimed the refused update was installed");
     } else if (mode == "no-reopen") {
       Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && Text(GetDlgItem(window, 207)) == L"Close"; });
       Require(applies == 1 && finalized == 1 && starts == 0, "unchecked reopen suppressed finalization or launched games");
@@ -177,7 +196,7 @@ int main(int argc, char** argv) try {
       "cancelling preview mutated maintenance state");
   else if (mode == "acceptance-failure") Require(result.accepted && !result.completed && !result.error.empty(),
       "handoff refusal was not reported");
-  else if (mode == "partial-close-failure") Require(result.accepted && !result.applied && result.completed,
+  else if (mode == "partial-close-failure" || mode == "no-reopen-apply-failure") Require(result.accepted && !result.applied && result.completed,
       "partial close restoration was not reported separately from apply");
   else if (mode == "continuation-loss") Require(result.accepted && result.applied && !result.completed
       && result.plan.sessions[0].phase == "restarted", "lost continuation did not retain last reported progress");

@@ -218,6 +218,7 @@ void Begin(HWND window, Window& state, Operation operation, bool reopen_sessions
           finished.completed = !HasFailedRestarts(state.coordinator->Plan());
         } else {
           if (state.accepted_failed) throw std::runtime_error("The producer handoff failed. Close this window and start the game normally.");
+          if (operation == Operation::Restore) state.coordinator->SelectStoppedForReopen();
           if (state.applied && !state.finalized && state.options.after_apply) {
             state.options.after_apply(*state.coordinator, report);
             state.finalized = true;

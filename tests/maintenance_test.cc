@@ -188,9 +188,12 @@ void OrdinaryRestartAndContinuation() {
   f.Start(L" -ccm alt.toml -logFile custom.log", true);
   f.Wait(1);
   MaintenanceCoordinator c(f.catalog, f.game);
+  c.SetReopen(false);
   c.Reserve();
   auto auth = c.Authorization();
   c.Close({}, nullptr, std::chrono::seconds(10));
+  c.SelectStoppedForReopen();
+  Check(c.Plan().sessions[0].reopen, "Explicit stopped-session recovery did not override the prior no-reopen choice");
   bool applied = false;
   c.WithStoppedInstallation([&](const InstallationLease &lease) {
     Check(lease.Owns(), "No exclusive installation access");

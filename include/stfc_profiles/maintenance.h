@@ -48,6 +48,9 @@ public:
   // Refresh before confirmation. After Reserve the captured set is immutable.
   void Refresh();
   void SetReopen(bool reopen);
+  // A new, explicit recovery action may reopen stopped targets even when the
+  // original update confirmation requested no automatic reopening.
+  void SelectStoppedForReopen();
   void Reserve();
   bool Reserved() const noexcept;
   const std::string &Authorization() const noexcept;
