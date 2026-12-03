@@ -158,6 +158,15 @@ void ThirteenSessions() {
             ordinary->arguments == std::vector<std::string>({"-ccm", "alt.toml", "-logFile", "custom.log"}),
         "Ordinary config route was not preserved");
   c.SetReopen(false);
+  auto case_plan = Json::parse(c.ExportPlan());
+  const auto uppercase_executable = Utf8(f.game / "PRIME.EXE");
+  case_plan["sessions"][0]["executable"] = uppercase_executable;
+  c.ImportPlan(case_plan.dump());
+  Check(Utf8(c.Plan().sessions[0].executable) == uppercase_executable,
+        "Windows executable casing did not round-trip");
+  auto unrelated = case_plan;
+  unrelated["sessions"][0]["executable"] = Utf8(f.game / "other.exe");
+  Throws([&] { c.ImportPlan(unrelated.dump()); }, "An unrelated executable entered the restart plan");
   c.Reserve();
   Throws([&] { InstallationLease blocked(f.catalog, f.game, false); }, "New admission crossed maintenance reservation");
   Throws(

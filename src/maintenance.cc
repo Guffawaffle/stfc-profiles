@@ -468,10 +468,15 @@ MaintenancePlan Decode(std::string_view text) {
     s.reopen = a.at("reopen").get<bool>();
     s.restarted_process_id = a.value("restartedProcessId", 0u);
     s.restarted_started = a.value("restartedStarted", std::uint64_t{});
+#if _WIN32
+    const bool expected_executable = SamePath(s.executable.lexically_normal(), p.game_directory / "prime.exe");
+#else
+    const bool expected_executable = s.executable.lexically_normal() == p.game_directory / "prime.exe";
+#endif
     if (!s.process_id || !s.started || !pids.insert(s.process_id).second ||
         (!s.profile_id.empty() && (!ValidId(s.profile_id) || !ids.insert(s.profile_id).second)) ||
         s.label.size() > 512 || s.message.size() > 4096 || !s.executable.is_absolute() ||
-        !s.working_directory.is_absolute() || s.executable.lexically_normal() != p.game_directory / "prime.exe" ||
+        !s.working_directory.is_absolute() || !expected_executable ||
         (s.phase != "running" && s.phase != "stopped" && s.phase != "started" && s.phase != "ready" &&
          s.phase != "restart-failed" && s.phase != "close-failed" && s.phase != "needs-attention" &&
          s.phase != "closing" && s.phase != "restarting"))
