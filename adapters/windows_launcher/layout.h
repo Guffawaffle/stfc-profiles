@@ -4,6 +4,8 @@
 #include <array>
 
 namespace stfc::profiles::windows_ui {
+// Both views reserve one copyable game-folder line below their action row.
+inline Box InstallationFooter(int width,int height) { return {24,height-24,width-48,16}; }
 // A layout is chosen once for the available work area. Content never selects
 // a layout; only initial creation or an explicit monitor/DPI transition does.
 struct PickerLayout {
@@ -21,18 +23,19 @@ struct PickerLayout {
       profile_label={44,138,532,18}; combo={44,164,532,250}; name_label={44,222,280,18};
       name={56,256,256,22}; create={336,246,112,42}; rename={460,246,116,42};
       status_label={44,348,532,16}; status={44,370,532,56}; progress={24,456,572,4};
-      refresh={24,494,112,40}; primary={364,490,232,48}; installation={24,542,572,16};
+      refresh={24,494,112,40}; primary={364,490,232,48}; installation=InstallationFooter(width,height);
       name_field={44,246,280,42}; cards={Box{24,120,572,196},Box{24,332,572,112}};
       return;
     }
     height = std::min(height, 480); dense = height < 420 || width < 560;
-    const int top=dense?76:84, form_height=dense?108:156;
-    const int row=dense?152:190, button=dense?80:96, gap=12;
+    const int top=64, form_height=dense?96:156;
+    const int row=dense?132:170, button=dense?80:96, gap=12;
     const int input_width=width-80-2*button-2*gap;
-    footer=height-(dense?48:64);
+    footer=height-(dense?72:80);
     profile_label={40,top+8,width-80,12}; combo={40,top+(dense?24:36),width-80,250};
-    name_label={40,dense?138:170,input_width,14}; name_field={40,row,input_width,dense?26:36};
-    name={52,row+(dense?3:8),input_width-24,dense?20:22};
+    name_label={40,dense?row+6:150,dense?36:input_width,14};
+    name_field={dense?84:40,row,input_width-(dense?44:0),dense?26:36};
+    name={name_field.x+12,row+(dense?3:8),name_field.width-24,dense?20:22};
     create={40+input_width+gap,row,button,dense?26:36}; rename={width-40-button,row,button,dense?26:36};
     const int status_top=top+form_height+12, status_bottom=footer-(dense?16:22);
     cards={Box{24,top,width-48,form_height},Box{24,status_top,width-48,status_bottom-status_top}};
@@ -41,7 +44,7 @@ struct PickerLayout {
     progress={24,footer-(dense?8:12),width-48,3};
     refresh={24,footer+8,dense?80:112,dense?32:36};
     primary={width-24-(dense?200:208),footer+6,dense?200:208,dense?36:40};
-    installation={24,56,width-48,18};
+    installation=InstallationFooter(width,height);
   }
 };
 
@@ -56,15 +59,15 @@ struct MaintenanceLayout {
         compact(width<900||height<636),dense(compact&&(height<420||width<680)) {
     RequireUsableClient(available);
     if(!compact){
-      footer=552;installation={24,108,852,20};summary={44,158,812,22};table={40,192,820,176};
-      status_label={44,412,812,18};status={44,436,812,36};progress={24,504,852,6};
-      reopen={24,524,500,22};refresh={24,568,112,40};cancel={498,568,116,40};primary={630,564,246,48};
-      cards={Box{24,144,852,240},Box{24,400,852,88}};columns={248,82,80,126,252};return;
+      footer=546;installation=InstallationFooter(width,height);summary={44,134,812,22};table={40,168,820,200};
+      status_label={44,412,812,18};status={44,436,812,36};progress={24,498,852,6};
+      reopen={24,518,500,22};refresh={24,562,112,40};cancel={498,562,116,40};primary={630,558,246,48};
+      cards={Box{24,120,852,264},Box{24,400,852,88}};columns={248,82,80,126,252};return;
     }
-    footer=height-(dense?48:72);
+    footer=height-(dense?72:96);
     const int checkbox=footer-(dense?22:28), rail=checkbox-(dense?8:12);
-    const int status_top=rail-(dense?36:88), status_height=dense?28:76, table_top=dense?76:84;
-    installation={24,56,width-48,18};cards={Box{24,table_top,width-48,status_top-12-table_top},
+    const int status_top=rail-(dense?36:88), status_height=dense?28:76, table_top=64;
+    installation=InstallationFooter(width,height);cards={Box{24,table_top,width-48,status_top-12-table_top},
                                          Box{24,status_top,width-48,status_height}};
     summary={40,table_top+8,width-80,dense?16:22};
     table={40,table_top+(dense?32:44),width-80,

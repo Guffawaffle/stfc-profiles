@@ -175,6 +175,37 @@ void FitsCurrentWorkArea(HWND window, std::initializer_list<int> controls) {
         "fitted native window clips a footer/status/control rectangle");
   }
 }
+void CopyableInstallationFooter(HWND window) {
+  const auto path = GetDlgItem(window, 209), primary = GetDlgItem(window, 206);
+  wchar_t kind[32]{}; GetClassNameW(path, kind, 32);
+  const auto style = GetWindowLongPtrW(path, GWL_STYLE);
+  Require(std::wstring_view(kind) == L"Edit" && (style & ES_READONLY) && (style & ES_AUTOHSCROLL)
+      && (style & WS_TABSTOP) && Text(path) == L"C:/fixture/game",
+      "session installation footer is not a copyable read-only native text field");
+  Require(GetNextDlgTabItem(window, primary, FALSE) == path,
+      "session installation footer does not follow the primary action in Tab order");
+  Focus(primary); TabTo(window, path);
+  SendMessageW(path, EM_SETSEL, 0, -1);
+  DWORD start = 0, end = 0;
+  SendMessageW(path, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+  Require(start == 0 && end == Text(path).size(), "session installation path cannot be selected for copying");
+  SendMessageW(path, EM_SETSEL, 0, 0);
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  } dpi_scope;
+  const auto dpi = GetDpiForWindow(window);
+  RECT client{}, footer{}; GetClientRect(window, &client); GetWindowRect(path, &footer);
+  MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&footer), 2);
+  Require(footer.left == MulDiv(24, dpi, 96) && footer.top == client.bottom - MulDiv(24, dpi, 96)
+      && footer.right == client.right - MulDiv(24, dpi, 96) && footer.bottom == client.bottom - MulDiv(8, dpi, 96),
+      "session installation path is not in the shared bottom footer slot");
+  for (const int id : {206, 207, 208}) {
+    RECT action{}; GetWindowRect(GetDlgItem(window, id), &action);
+    MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&action), 2);
+    Require(action.bottom <= footer.top, "session action overlaps the installation footer");
+  }
+}
 void PresentationEventsStayFixed(HWND window, const Geometry& expected) {
   SendMessageW(window, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
   Unshifted(window, expected, "WM_SETTINGCHANGE");
@@ -280,6 +311,22 @@ void FixedHeaderGestures(HWND window, const Geometry& expected) {
   SendMessageW(header, WM_LBUTTONUP, 0, divider);
   Unshifted(window, expected);
 }
+void MaintenanceFooterContract(const stfc::profiles::windows_ui::MaintenanceLayout& layout) {
+  const auto path = layout.installation;
+  Require(path.x == 24 && path.y == layout.height - 24 && path.width == layout.width - 48 && path.height == 16,
+      "session layout does not use the shared bottom installation slot");
+  Require(path.y >= layout.footer && layout.primary.y + layout.primary.height <= path.y
+      && layout.cancel.y + layout.cancel.height <= path.y && layout.refresh.y + layout.refresh.height <= path.y,
+      "session actions or header path invade the installation footer");
+  const auto bounded = [&](stfc::profiles::windows_ui::Box box) {
+    Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0
+        && box.x + box.width <= layout.width && box.y + box.height <= layout.height,
+        "session boundary layout clips a control");
+  };
+  for (const auto box : {path, layout.summary, layout.table, layout.status_label, layout.status,
+      layout.progress, layout.reopen, layout.refresh, layout.cancel, layout.primary}) bounded(box);
+  for (const auto box : layout.cards) bounded(box);
+}
 void MaintenanceWorkAreaMatrix() {
   using namespace stfc::profiles::windows_ui;
   constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -292,6 +339,7 @@ void MaintenanceWorkAreaMatrix() {
       const auto work_height = work.cy - MulDiv(48, dpi, 96);
       const auto available = AvailableForWorkArea({20, 30, 20 + work.cx, 30 + work_height}, dpi, frame_width, frame_height);
       const MaintenanceLayout layout(available);
+      MaintenanceFooterContract(layout);
       Require(layout.width <= available.width && layout.height <= available.height,
           "chosen session client exceeds the available work area");
       const auto client_width = std::min(MulDiv(layout.width, dpi, 96), static_cast<int>(work.cx - frame_width));
@@ -321,6 +369,7 @@ void MaintenanceWorkAreaMatrix() {
           "session fitted status, reopening choice and footer regions overlap");
     }
   }
+  MaintenanceFooterContract(MaintenanceLayout(ClientSize{440, 288}));
   bool refused = false;
   try { (void)MaintenanceLayout(ClientSize{440, 287}); } catch (const std::exception&) { refused = true; }
   Require(refused, "unusable session height produced a clipped window instead of a refusal");
@@ -467,6 +516,8 @@ int main(int argc, char** argv) try {
     Require(Text(GetDlgItem(window, 202)).find(mode == "layout-stability" ? L"33 profiles + 1 ordinary" : L"12 profiles + 1 ordinary") != std::wstring::npos,
         "summary did not include the ordinary session");
     Require(Text(action) == action_label, "confirmation did not disclose total affected sessions");
+    CopyableInstallationFooter(window);
+    Unshifted(window, geometry, "copyable installation footer");
     const auto reopen = GetDlgItem(window, 205);
     Require((GetWindowLongPtrW(reopen, GWL_STYLE) & BS_TYPEMASK) == BS_AUTOCHECKBOX
         && SendMessageW(reopen, BM_GETCHECK, 0, 0) == BST_CHECKED,

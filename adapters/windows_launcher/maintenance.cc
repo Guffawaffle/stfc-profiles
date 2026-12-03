@@ -495,8 +495,6 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
     state.theme.Attach(window);FitLayout(window,state);
     using windows_ui::Font;
     auto& theme = state.theme;
-    theme.Muted(theme.Control(window, L"STATIC", game_directory.c_str(), installation_path,
-        SS_PATHELLIPSIS | SS_NOPREFIX, {24, 108, 852, 20}, Font::Small, false));
     theme.Control(window, L"STATIC", L"Inspecting running sessions…", summary, SS_NOPREFIX,
                   {44, 158, 812, 22}, Font::Strong);
     const auto list = theme.Control(window, WC_LISTVIEWW, L"", sessions,
@@ -530,6 +528,8 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
                   {498, 568, 116, 40}, Font::Strong);
     theme.Control(window, L"BUTTON", L"Checking…", confirm, BS_OWNERDRAW | WS_TABSTOP,
                   {630, 564, 246, 48}, Font::Strong);
+    theme.Muted(theme.Control(window,L"EDIT",game_directory.c_str(),installation_path,
+        ES_READONLY|ES_AUTOHSCROLL|WS_TABSTOP,state.layout.installation,Font::Small));
     Layout(window, state);
     ShowWindow(window, SW_SHOWNORMAL);
     Begin(window, state, Operation::Inspect, true);

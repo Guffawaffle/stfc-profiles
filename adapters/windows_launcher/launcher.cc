@@ -64,11 +64,12 @@ void Layout(HWND window, Window& state) {
   SendDlgItemMessageW(window, profiles, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), state.theme.Px(32));
   SendDlgItemMessageW(window, profiles, CB_SETITEMHEIGHT, 0, state.theme.Px(32));
   place(name_label, layout.name_label, Font::Small); place(name, layout.name);
+  SetDlgItemTextW(window,name_label,layout.dense?L"Name":L"Profile name");
   place(create, layout.create, Font::Strong); place(rename, layout.rename, Font::Strong);
   place(status_label, layout.status_label, Font::Small); place(status, layout.status);
   SetDlgItemTextW(window,status_label,layout.dense?L"STATUS":L"SESSION DETAILS");
   place(progress, layout.progress);place(refresh, layout.refresh, Font::Strong);place(play, layout.primary, Font::Strong);
-  place(installation, layout.installation, Font::Small);state.theme.Surface(GetDlgItem(window,installation),!layout.compact);
+  place(installation, layout.installation, Font::Small);
 }
 void FitLayout(HWND window, Window& state) {
   state.layout=windows_ui::PickerLayout(state.theme.AvailableClient(window));

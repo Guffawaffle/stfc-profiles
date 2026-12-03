@@ -77,6 +77,8 @@ The picker and maintenance view share the Mac launcher's pale/navy surfaces,
 cyan primary action, system-font hierarchy and 24-pixel logical spacing.
 They follow the Windows application theme and retain native accessible controls.
 Producer-supplied artwork remains outside the shared component.
+Both windows use the same copyable game-folder line in the footer, below the
+action buttons, including their compact layouts. Its slot is reserved at creation.
 
 The preferred client areas are 620 by 566 logical pixels for the picker and
 900 by 636 for maintenance. A compact layout fits smaller monitor work areas,

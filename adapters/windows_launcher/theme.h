@@ -438,10 +438,6 @@ public:
     return child;
   }
   void Muted(HWND control) const { SetPropW(control, muted_property, reinterpret_cast<HANDLE>(1)); }
-  void Surface(HWND control, bool card) const {
-    if (card) SetPropW(control, surface_property, reinterpret_cast<HANDLE>(1));
-    else RemovePropW(control, surface_property);
-  }
   void Error(HWND control, bool error) const {
     if (error) SetPropW(control, error_property, reinterpret_cast<HANDLE>(1));
     else RemovePropW(control, error_property);

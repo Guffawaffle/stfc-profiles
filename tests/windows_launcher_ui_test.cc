@@ -178,6 +178,37 @@ void FitsCurrentWorkArea(HWND window, std::initializer_list<int> controls) {
         "fitted native window clips a footer/status/control rectangle");
   }
 }
+void CopyableInstallationFooter(HWND window) {
+  const auto path = GetDlgItem(window, 112), primary = GetDlgItem(window, 103);
+  wchar_t kind[32]{}; GetClassNameW(path, kind, 32);
+  const auto style = GetWindowLongPtrW(path, GWL_STYLE);
+  Require(std::wstring_view(kind) == L"Edit" && (style & ES_READONLY) && (style & ES_AUTOHSCROLL)
+      && (style & WS_TABSTOP) && Text(path) == L"C:/fixture/game",
+      "picker installation footer is not a copyable read-only native text field");
+  Require(GetNextDlgTabItem(window, primary, FALSE) == path,
+      "picker installation footer does not follow the primary action in Tab order");
+  Focus(primary); TabTo(window, path);
+  SendMessageW(path, EM_SETSEL, 0, -1);
+  DWORD start = 0, end = 0;
+  SendMessageW(path, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+  Require(start == 0 && end == Text(path).size(), "picker installation path cannot be selected for copying");
+  SendMessageW(path, EM_SETSEL, 0, 0);
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  } dpi_scope;
+  const auto dpi = GetDpiForWindow(window);
+  RECT client{}, footer{}; GetClientRect(window, &client); GetWindowRect(path, &footer);
+  MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&footer), 2);
+  Require(footer.left == MulDiv(24, dpi, 96) && footer.top == client.bottom - MulDiv(24, dpi, 96)
+      && footer.right == client.right - MulDiv(24, dpi, 96) && footer.bottom == client.bottom - MulDiv(8, dpi, 96),
+      "picker installation path is not in the shared bottom footer slot");
+  for (const int id : {103, 106}) {
+    RECT action{}; GetWindowRect(GetDlgItem(window, id), &action);
+    MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&action), 2);
+    Require(action.bottom <= footer.top, "picker action overlaps the installation footer");
+  }
+}
 void PresentationEventsStayFixed(HWND window, const Geometry& expected) {
   SendMessageW(window, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
   Unshifted(window, expected);
@@ -282,6 +313,25 @@ Json Entry(const char* id, std::string name, const char* kind, const char* activ
   return {{"id", id}, {"name", std::move(name)}, {"kind", kind}, {"activity", activity}, {"revision", "fixture"}};
 }
 struct Admission final : stfc::profiles::LauncherAdmission {};
+void PickerFooterContract(const stfc::profiles::windows_ui::PickerLayout& layout) {
+  const auto path = layout.installation;
+  Require(path.x == 24 && path.y == layout.height - 24 && path.width == layout.width - 48 && path.height == 16,
+      "picker layout does not use the shared bottom installation slot");
+  Require(path.y >= layout.footer && layout.primary.y + layout.primary.height <= path.y
+      && layout.refresh.y + layout.refresh.height <= path.y,
+      "picker actions or header path invade the installation footer");
+  const auto bounded = [&](stfc::profiles::windows_ui::Box box) {
+    Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0
+        && box.x + box.width <= layout.width && box.y + box.height <= layout.height,
+        "picker boundary layout clips a control");
+  };
+  for (const auto box : {layout.profile_label, layout.name_label, layout.name, layout.create, layout.rename,
+      layout.status_label, layout.status, layout.progress, layout.refresh, layout.primary, path, layout.name_field}) bounded(box);
+  for (const auto box : layout.cards) bounded(box);
+  auto closed_combo = layout.combo; closed_combo.height = 36; bounded(closed_combo);
+  if (layout.dense) Require(layout.name_label.x + layout.name_label.width <= layout.name_field.x,
+      "dense picker name label overlaps its adjacent field");
+}
 void PickerWorkAreaMatrix() {
   using namespace stfc::profiles::windows_ui;
   constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -294,6 +344,7 @@ void PickerWorkAreaMatrix() {
       const auto work_height = work.cy - MulDiv(48, dpi, 96);
       const auto available = AvailableForWorkArea({20, 30, 20 + work.cx, 30 + work_height}, dpi, frame_width, frame_height);
       const PickerLayout layout(available);
+      PickerFooterContract(layout);
       Require(layout.width <= available.width && layout.height <= available.height,
           "chosen picker client exceeds the available work area");
       const auto client_width = std::min(MulDiv(layout.width, dpi, 96), static_cast<int>(work.cx - frame_width));
@@ -320,6 +371,7 @@ void PickerWorkAreaMatrix() {
           "picker fitted status and footer regions overlap");
     }
   }
+  PickerFooterContract(PickerLayout(ClientSize{440, 288}));
   bool refused = false;
   try { (void)PickerLayout(ClientSize{439, 288}); } catch (const std::exception&) { refused = true; }
   Require(refused, "unusable picker width produced a clipped window instead of a refusal");
@@ -372,6 +424,8 @@ int main() try {
       Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
       Unshifted(window, geometry);
       FitsCurrentWorkArea(window, {101, 102, 103, 104, 105, 106, 107, 110, 112});
+      CopyableInstallationFooter(window);
+      Unshifted(window, geometry);
       PresentationEventsStayFixed(window, geometry);
       SameDpiMonitorMoves(window, geometry);
       RejectedDpiKeepsPresentation(window, geometry);
