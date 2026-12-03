@@ -15,6 +15,16 @@
 namespace stfc::profiles::windows_ui {
 enum class Font { Body, Small, Strong, Title };
 struct Box { int x, y, width, height; };
+struct ClientSize { int width, height; };
+inline void RequireUsableClient(ClientSize size) {
+  if (size.width < 440 || size.height < 288)
+    throw std::runtime_error("The desktop work area is too small at this display scale. Use a larger display or reduce display scaling before opening Profiles.");
+}
+inline ClientSize AvailableForWorkArea(RECT work, UINT dpi, int frame_width, int frame_height) {
+  if (!dpi) throw std::invalid_argument("Invalid display scale.");
+  return {static_cast<int>(static_cast<long long>(std::max(0L, work.right-work.left-frame_width))*96/dpi),
+          static_cast<int>(static_cast<long long>(std::max(0L, work.bottom-work.top-frame_height))*96/dpi)};
+}
 
 class ThreadDpiScope {
   DPI_AWARENESS_CONTEXT previous_ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -119,6 +129,63 @@ class Theme {
     if (message == WM_NCDESTROY) RemoveWindowSubclass(window, ReadOnlyProcedure, id);
     return DefSubclassProc(window, message, wparam, lparam);
   }
+  void PaintScrollBar(HWND window, HDC supplied = nullptr) const {
+    // Paint the existing non-client scrollbar. Windows still owns its range,
+    // hit testing, drag tracking, keyboard behavior and accessibility object.
+    if (high_contrast_) return;
+    SCROLLBARINFO bar{sizeof(bar)};
+    if (!GetScrollBarInfo(window, OBJID_VSCROLL, &bar)
+        || (bar.rgstate[0] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN))) return;
+    RECT outer{}; GetWindowRect(window, &outer);
+    OffsetRect(&bar.rcScrollBar, -outer.left, -outer.top);
+    const auto dc = supplied ? supplied : GetWindowDC(window);
+    if (!dc) return;
+    const auto saved = SaveDC(dc);
+    const auto rail = bar.rcScrollBar;
+    IntersectClipRect(dc, rail.left, rail.top, rail.right, rail.bottom);
+    FillRect(dc, &rail, surface_brush_);
+    const int arrow = std::min<int>(bar.dxyLineButton, (rail.bottom-rail.top)/2);
+    auto chevron = [&](bool down, int center, DWORD state) {
+      const auto color = (state & STATE_SYSTEM_UNAVAILABLE) ? border : muted;
+      const auto pen = CreatePen(PS_SOLID, std::max(1, Px(1)), color);
+      const auto old = SelectObject(dc, pen);
+      const int middle = (rail.left+rail.right)/2, half = Px(3), slope = down ? 1 : -1;
+      MoveToEx(dc, middle-half, center-slope*Px(1), nullptr);
+      LineTo(dc, middle, center+slope*Px(2)); LineTo(dc, middle+half, center-slope*Px(1));
+      SelectObject(dc, old); DeleteObject(pen);
+    };
+    chevron(false, rail.top+arrow/2, bar.rgstate[1]);
+    chevron(true, rail.bottom-arrow/2, bar.rgstate[5]);
+    SCROLLINFO range{sizeof(range),SIF_RANGE|SIF_PAGE};
+    const bool scrollable = GetScrollInfo(window,SB_VERT,&range)
+        && range.nMax-range.nMin-static_cast<int>(range.nPage ? range.nPage-1 : 0)>0;
+    if (scrollable && !(bar.rgstate[3] & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_UNAVAILABLE))
+        && bar.xyThumbBottom > bar.xyThumbTop) {
+      RECT thumb{rail.left+Px(5),rail.top+bar.xyThumbTop,
+                 rail.right-Px(5),rail.top+bar.xyThumbBottom};
+      thumb.top=std::max(thumb.top,rail.top+arrow);thumb.bottom=std::min(thumb.bottom,rail.bottom-arrow);
+      const auto color = (bar.rgstate[3] & STATE_SYSTEM_PRESSED) ? accent : Blend(muted,surface,60);
+      if (thumb.right>thumb.left && thumb.bottom>thumb.top) Round(dc,thumb,color,color,6);
+    }
+    RestoreDC(dc,saved); if (!supplied) ReleaseDC(window,dc);
+  }
+  static LRESULT CALLBACK ScrollBarProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                             UINT_PTR id, DWORD_PTR reference) {
+    const auto& theme = *reinterpret_cast<const Theme*>(reference);
+    if (message == WM_NCDESTROY) {
+      RemoveWindowSubclass(window,ScrollBarProcedure,id);
+      return DefSubclassProc(window,message,wparam,lparam);
+    }
+    const auto result = DefSubclassProc(window,message,wparam,lparam);
+    switch (message) {
+      case WM_PRINT: if (lparam & PRF_NONCLIENT) theme.PaintScrollBar(window,reinterpret_cast<HDC>(wparam)); break;
+      case WM_NCPAINT: case WM_PAINT: case WM_VSCROLL: case WM_MOUSEWHEEL:
+      case WM_NCMOUSEMOVE: case WM_NCLBUTTONDOWN: case WM_NCLBUTTONUP:
+      case WM_KEYDOWN: case WM_SETTEXT: case WM_SIZE: case WM_STYLECHANGED:
+        theme.PaintScrollBar(window); break;
+    }
+    return result;
+  }
   static void ComboText(HWND window, UINT index, wchar_t* text, int capacity, const wchar_t* placeholder) {
     if (index == static_cast<UINT>(-1)) { lstrcpynW(text, placeholder, capacity); return; }
     const auto length = SendMessageW(window, CB_GETLBTEXTLEN, index, 0);
@@ -135,14 +202,21 @@ class Theme {
       const auto dc = message == WM_PRINTCLIENT ? reinterpret_cast<HDC>(wparam) : BeginPaint(window, &paint);
       const auto saved = SaveDC(dc); RECT rect{}; GetClientRect(window, &rect);
       FillRect(dc, &rect, theme.surface_brush_);
-      theme.Round(dc, rect, theme.field, GetFocus() == window ? theme.accent : theme.border, 8);
+      const bool active = GetFocus() == window || SendMessageW(window, CB_GETDROPPEDSTATE, 0, 0);
+      const auto outline = active ? theme.accent : Blend(theme.muted,theme.surface,35);
+      theme.Round(dc, rect, theme.field, outline, 8);
       wchar_t label[256]{};
       ComboText(window, static_cast<UINT>(SendMessageW(window, CB_GETCURSEL, 0, 0)), label, 256, L"Choose a profile");
       auto content = rect; content.left += theme.Px(12); content.right -= theme.Px(40);
       SelectObject(dc, theme.body_); SetBkMode(dc, TRANSPARENT);
       SetTextColor(dc, IsWindowEnabled(window) ? theme.text : theme.muted);
       DrawTextW(dc, label, -1, &content, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-      const auto pen = CreatePen(PS_SOLID, theme.Px(2), theme.muted); const auto old = SelectObject(dc, pen);
+      const auto divider = CreatePen(PS_SOLID, std::max(1,theme.Px(1)), outline);
+      const auto before = SelectObject(dc,divider);
+      MoveToEx(dc,rect.right-theme.Px(36),rect.top+theme.Px(9),nullptr);
+      LineTo(dc,rect.right-theme.Px(36),rect.bottom-theme.Px(9));
+      SelectObject(dc,before);DeleteObject(divider);
+      const auto pen = CreatePen(PS_SOLID, theme.Px(2), active ? theme.accent : theme.muted); const auto old = SelectObject(dc, pen);
       const int middle = rect.right - theme.Px(19), center = (rect.top + rect.bottom) / 2;
       MoveToEx(dc, middle - theme.Px(4), center - theme.Px(2), nullptr);
       LineTo(dc, middle, center + theme.Px(2)); LineTo(dc, middle + theme.Px(4), center - theme.Px(2));
@@ -162,6 +236,16 @@ class Theme {
   static LRESULT CALLBACK HeaderProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
                                           UINT_PTR id, DWORD_PTR reference) {
     const auto& theme = *reinterpret_cast<const Theme*>(reference);
+    if (message == WM_WINDOWPOSCHANGING) {
+      // ListView recalculates its header as rows make its native scroll bar
+      // appear/disappear. Reserve the same rail in both states. The parent is
+      // our borderless table, so its outer width is the stable layout width.
+      auto& position = *reinterpret_cast<WINDOWPOS*>(lparam);
+      if (!(position.flags & SWP_NOSIZE)) {
+        RECT table{}; GetWindowRect(GetParent(window), &table);
+        position.cx = std::max(0L, table.right-table.left-GetSystemMetricsForDpi(SM_CXVSCROLL,theme.dpi));
+      }
+    }
     // This table has no sorting or resize actions. Keep its columns fixed even
     // in system DLL hosts using an older common-controls activation context.
     if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_LBUTTONDBLCLK) return 0;
@@ -240,12 +324,30 @@ public:
       (void)DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, &immersive, sizeof(immersive));
     }
   }
+  RECT WorkArea(HWND window) const {
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+      throw std::runtime_error("The display work area could not be inspected.");
+    return monitor.rcWork;
+  }
+  ClientSize AvailableClient(HWND window) const {
+    RECT frame{};
+    AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(window,GWL_STYLE)),FALSE,
+        static_cast<DWORD>(GetWindowLongPtrW(window,GWL_EXSTYLE)),dpi);
+    return AvailableForWorkArea(WorkArea(window),dpi,frame.right-frame.left,frame.bottom-frame.top);
+  }
   void SizeWindow(HWND window, int width, int height) const {
+    const auto available=AvailableClient(window); RequireUsableClient(available);
+    width=std::min(width,available.width);height=std::min(height,available.height);
     auto rect = Rect({0, 0, width, height});
     AdjustWindowRectExForDpi(&rect, static_cast<DWORD>(GetWindowLongPtrW(window, GWL_STYLE)), FALSE,
                              static_cast<DWORD>(GetWindowLongPtrW(window, GWL_EXSTYLE)), dpi);
-    SetWindowPos(window, nullptr, 0, 0, rect.right - rect.left, rect.bottom - rect.top,
-                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    const auto work=WorkArea(window);RECT current{};GetWindowRect(window,&current);
+    const int outer_width=std::min(rect.right-rect.left,work.right-work.left);
+    const int outer_height=std::min(rect.bottom-rect.top,work.bottom-work.top);
+    const int left=std::clamp(current.left,work.left,work.right-outer_width);
+    const int top=std::clamp(current.top,work.top,work.bottom-outer_height);
+    SetWindowPos(window, nullptr, left, top, outer_width, outer_height, SWP_NOZORDER | SWP_NOACTIVATE);
   }
   void SetFont(HWND control, Font font) const {
     SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(Handle(font)), TRUE);
@@ -267,7 +369,15 @@ public:
     else if (lstrcmpW(kind, L"BUTTON") == 0) SetWindowTheme(child, L"", L"");
     if (lstrcmpW(kind, L"EDIT") == 0 && (styles & ES_READONLY) && (styles & ES_MULTILINE))
       SetWindowSubclass(child, ReadOnlyProcedure, 1, 0);
-    if (lstrcmpW(kind, L"COMBOBOX") == 0) SetWindowSubclass(child, ComboProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
+    if (styles & WS_VSCROLL)
+      SetWindowSubclass(child, ScrollBarProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
+    if (lstrcmpW(kind, L"COMBOBOX") == 0) {
+      SetWindowTheme(child,L"",L"");
+      SetWindowLongPtrW(child,GWL_STYLE,GetWindowLongPtrW(child,GWL_STYLE)&~WS_BORDER);
+      SetWindowLongPtrW(child,GWL_EXSTYLE,GetWindowLongPtrW(child,GWL_EXSTYLE)&~(WS_EX_CLIENTEDGE|WS_EX_STATICEDGE));
+      SetWindowPos(child,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+      SetWindowSubclass(child, ComboProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
+    }
     if (lstrcmpW(kind, PROGRESS_CLASSW) == 0) {
       SetWindowLongPtrW(child, GWL_STYLE, GetWindowLongPtrW(child, GWL_STYLE) & ~WS_BORDER);
       SetWindowLongPtrW(child, GWL_EXSTYLE,
@@ -282,6 +392,10 @@ public:
     return child;
   }
   void Muted(HWND control) const { SetPropW(control, muted_property, reinterpret_cast<HANDLE>(1)); }
+  void Surface(HWND control, bool card) const {
+    if (card) SetPropW(control, surface_property, reinterpret_cast<HANDLE>(1));
+    else RemovePropW(control, surface_property);
+  }
   void Error(HWND control, bool error) const {
     if (error) SetPropW(control, error_property, reinterpret_cast<HANDLE>(1));
     else RemovePropW(control, error_property);
@@ -338,7 +452,7 @@ public:
   void Paint(HWND window, std::initializer_list<Box> cards, int footer_y,
              const WindowsLauncherAppearance& appearance, const wchar_t* title,
              const wchar_t* subtitle, const wchar_t* kicker,
-             std::initializer_list<Box> fields = {}) const {
+             std::initializer_list<Box> fields = {}, bool compact = false) const {
     PAINTSTRUCT paint{}; const auto dc = BeginPaint(window, &paint); const auto saved = SaveDC(dc);
     RECT client{}; GetClientRect(window, &client); FillRect(dc, &client, background_brush_);
     for (const auto& card : cards) Round(dc, Rect(card), surface, border, 12);
@@ -346,20 +460,21 @@ public:
     const RECT footer{0, Px(footer_y), client.right, client.bottom}; FillRect(dc, &footer, surface_brush_);
     const auto pen = CreatePen(PS_SOLID, 1, border); const auto old = SelectObject(dc, pen);
     MoveToEx(dc, 0, footer.top, nullptr); LineTo(dc, client.right, footer.top); SelectObject(dc, old); DeleteObject(pen);
-    int left = 24;
+    int left = 24; const int icon_size=compact?40:56;
     if (appearance.icon_module && appearance.icon_resource > 0) {
       const auto icon = static_cast<HICON>(LoadImageW(appearance.icon_module, MAKEINTRESOURCEW(appearance.icon_resource),
-          IMAGE_ICON, Px(56), Px(56), LR_SHARED));
-      if (icon) DrawIconEx(dc, Px(24), Px(26), icon, Px(56), Px(56), 0, nullptr, DI_NORMAL);
-      left = 96;
+          IMAGE_ICON, Px(icon_size), Px(icon_size), LR_SHARED));
+      if (icon) DrawIconEx(dc, Px(24), Px(compact?10:26), icon, Px(icon_size), Px(icon_size), 0, nullptr, DI_NORMAL);
+      left = compact?80:96;
     }
     const auto width = MulDiv(client.right, 96, dpi) - left - 24;
-    Label(dc, kicker, {left, 18, width, 17}, Font::Small, muted);
-    Label(dc, title, {left, 36, width, 32}, Font::Title, text);
-    Label(dc, subtitle, {left, 74, width, 28}, Font::Body, muted);
+    Label(dc, kicker, {left, compact?6:18, width, 17}, Font::Small, muted);
+    Label(dc, title, {left, compact?22:36, width, 32}, Font::Title, text);
+    if(!compact) Label(dc, subtitle, {left, 74, width, 28}, Font::Body, muted);
     RestoreDC(dc, saved); EndPaint(window, &paint);
   }
   void StyleList(HWND list) const {
+    SetWindowSubclass(list, ScrollBarProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
     SetFont(list, Font::Body);
     SendMessageW(list, LVM_SETBKCOLOR, 0, surface);
     SendMessageW(list, LVM_SETTEXTBKCOLOR, 0, surface);

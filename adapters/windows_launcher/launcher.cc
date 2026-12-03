@@ -2,6 +2,7 @@
 #include "stfc_profiles/windows_launcher.h"
 #include "stfc_profiles/catalog.h"
 #include "theme.h"
+#include "layout.h"
 #include <Windows.h>
 #include <shobjidl.h>
 #include <nlohmann/json.hpp>
@@ -46,6 +47,7 @@ Json Call(Json request) {
 }
 struct Window {
   windows_ui::Theme theme;
+  windows_ui::PickerLayout layout{windows_ui::ClientSize{620,566}};
   WindowsLauncherAppearance appearance;
   std::filesystem::path game;
   std::function<std::unique_ptr<LauncherAdmission>()> admit;
@@ -55,18 +57,22 @@ struct Window {
   bool busy = false;
 };
 void Layout(HWND window, Window& state) {
+  const auto& layout=state.layout;
   const auto place = [&](int id, windows_ui::Box box, Font font = Font::Body) { state.theme.Place(GetDlgItem(window, id), box, font); };
-  place(profiles_label, {44, 138, 532, 18}, Font::Small);
-  place(profiles, {44, 164, 532, 250});
+  place(profiles_label, layout.profile_label, Font::Small);
+  place(profiles, layout.combo);
   SendDlgItemMessageW(window, profiles, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), state.theme.Px(32));
   SendDlgItemMessageW(window, profiles, CB_SETITEMHEIGHT, 0, state.theme.Px(32));
-  place(name_label, {44, 222, 280, 18}, Font::Small);
-  place(name, {56, 256, 256, 22});
-  place(create, {336, 246, 112, 42}, Font::Strong); place(rename, {460, 246, 116, 42}, Font::Strong);
-  place(status_label, {44, 348, 532, 16}, Font::Small); place(status, {44, 370, 532, 56});
-  place(progress, {24, 456, 572, 4});
-  place(refresh, {24, 494, 112, 40}, Font::Strong); place(play, {364, 490, 232, 48}, Font::Strong);
-  place(installation, {24, 542, 572, 16}, Font::Small);
+  place(name_label, layout.name_label, Font::Small); place(name, layout.name);
+  place(create, layout.create, Font::Strong); place(rename, layout.rename, Font::Strong);
+  place(status_label, layout.status_label, Font::Small); place(status, layout.status);
+  SetDlgItemTextW(window,status_label,layout.dense?L"STATUS":L"SESSION DETAILS");
+  place(progress, layout.progress);place(refresh, layout.refresh, Font::Strong);place(play, layout.primary, Font::Strong);
+  place(installation, layout.installation, Font::Small);state.theme.Surface(GetDlgItem(window,installation),!layout.compact);
+}
+void FitLayout(HWND window, Window& state) {
+  state.layout=windows_ui::PickerLayout(state.theme.AvailableClient(window));
+  state.theme.SizeWindow(window,state.layout.width,state.layout.height);
 }
 void Text(HWND window, const std::wstring& text) {
   SetDlgItemTextW(window, status, text.c_str());
@@ -157,8 +163,9 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     if (state) {
       if (const auto color = state->theme.Colors(message, wparam, lparam)) return color;
       if (message == WM_PAINT) {
-        state->theme.Paint(window, {{24,120,572,196}, {24,332,572,112}}, 476, state->appearance,
-            L"Profiles", L"Choose your login. Keep each setup separate.", L"QUICK LAUNCH", {{44,246,280,42}});
+        const auto& layout=state->layout;
+        state->theme.Paint(window, {layout.cards[0],layout.cards[1]}, layout.footer, state->appearance,
+            L"Profiles", L"Choose your login. Keep each setup separate.", L"QUICK LAUNCH", {layout.name_field},layout.compact);
         return 0;
       }
       if (message == WM_ERASEBKGND) return 1;
@@ -170,9 +177,9 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         reinterpret_cast<MEASUREITEMSTRUCT*>(lparam)->itemHeight = state->theme.Px(32); return TRUE;
       }
       if (message == DM_GETDEFID) return MAKELRESULT(play, DC_HASDEFID);
-      if (message == WM_DPICHANGED) { state->theme.DpiChanged(window, wparam, lparam); Layout(window, *state); return 0; }
+      if (message == WM_DPICHANGED) { state->theme.DpiChanged(window, wparam, lparam); FitLayout(window,*state);Layout(window, *state); return 0; }
       if (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED) {
-        state->theme.Attach(window); Layout(window, *state); InvalidateRect(window, nullptr, TRUE); return 0;
+        state->theme.Attach(window);FitLayout(window,*state); Layout(window, *state); InvalidateRect(window, nullptr, TRUE); return 0;
       }
       if (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL) { SendMessageW(window, WM_CLOSE, 0, 0); return 0; }
     }
@@ -235,10 +242,10 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
       WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 640, 390,
       nullptr, nullptr, type.hInstance, &state);
   if (!window) throw std::runtime_error("The profile window could not open.");
-  state.theme.Attach(window); state.theme.SizeWindow(window, 620, 566);
   if (large_icon) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large_icon));
   if (small_icon) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
   try {
+    state.theme.Attach(window);FitLayout(window,state);
     const auto control = [&](const wchar_t* kind, const wchar_t* text, int id, DWORD style,
                              Font font = Font::Body, bool card = true) {
       return state.theme.Control(window, kind, text, id, style, {0,0,1,1}, font, card);

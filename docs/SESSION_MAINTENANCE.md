@@ -78,12 +78,22 @@ cyan primary action, system-font hierarchy and 24-pixel logical spacing.
 They follow the Windows application theme and retain native accessible controls.
 Producer-supplied artwork remains outside the shared component.
 
-The picker has a fixed 620 by 566 logical-pixel client area; maintenance uses
-900 by 636. Headers, cards, diagnostics, progress and footer controls keep their
+The preferred client areas are 620 by 566 logical pixels for the picker and
+900 by 636 for maintenance. A compact layout fits smaller monitor work areas,
+including their taskbar and current DPI. The layout is chosen at creation and
+reconsidered only for monitor, DPI or system-setting changes. Content never
+chooses a layout. Work areas below 440 by 288 logical client pixels report an
+error before any session is closed. Fonts retain their normal readable sizes;
+compact table and diagnostic viewports scroll instead of pushing actions away.
+Headers, cards, diagnostics, progress and footer controls keep their
 reserved rectangles through loading, empty data, selection, progress, errors,
 retry and completion. Alternate action labels never resize a button. Long text
 scrolls or truncates inside its existing slot. Table columns never auto-size;
-progress updates preserve selection and the top visible row.
+progress updates preserve selection and the top visible row. The table and
+diagnostics reserve their scroll rails even when their contents are short.
+The dropdown uses a flat rounded outline and a separate chevron area. Text and
+table scrollbars use the matching palette while Windows retains their native
+scrolling and accessibility behavior; high contrast uses system scrollbar paint.
 
 Only a deliberate monitor/DPI change rescales the logical layout. Status or
 content changes never resize or recenter a window. The initial native table

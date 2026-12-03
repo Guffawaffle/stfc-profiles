@@ -2,6 +2,7 @@
 // files, catalog or account data are inspected or changed by this fixture.
 #include "stfc_profiles/windows_maintenance.h"
 #include "stfc_profiles/catalog.h"
+#include "../adapters/windows_launcher/layout.h"
 #include <Windows.h>
 #include <gdiplus.h>
 #include <commctrl.h>
@@ -9,6 +10,7 @@
 #include <array>
 #include <future>
 #include <iostream>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <thread>
@@ -37,9 +39,9 @@ std::wstring Text(HWND control) {
   text.resize(GetWindowTextW(control, text.data(), static_cast<int>(text.size())));
   return text;
 }
-void Capture(HWND window) {
+void Capture(HWND window, const wchar_t* variable = L"STFC_UI_FIXTURE_CAPTURE") {
   wchar_t path[32768]{};
-  const auto length = GetEnvironmentVariableW(L"STFC_UI_FIXTURE_CAPTURE", path, 32768);
+  const auto length = GetEnvironmentVariableW(variable, path, 32768);
   if (!length) return;
   Require(length < 32768, "fixture capture path is too long");
   struct DpiScope {
@@ -78,6 +80,13 @@ void Capture(HWND window) {
     return;
   }
   throw std::runtime_error("fixture PNG encoder unavailable");
+}
+void ScrollableDiagnostic(HWND control) {
+  Require(SendMessageW(control, EM_GETLINECOUNT, 0, 0) > 3, "long diagnostic did not expose multiple lines");
+  SendMessageW(control, EM_LINESCROLL, 0, -32767);
+  Require(SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) == 0, "diagnostic could not return to its first line");
+  SendMessageW(control, EM_SCROLL, SB_PAGEDOWN, 0);
+  Require(SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) > 0, "native scrolling could not read the long diagnostic");
 }
 HWND Focused() {
   GUITHREADINFO info{sizeof(info)};
@@ -124,7 +133,7 @@ Geometry Bounds(HWND window) {
     geometry.columns[index] = SendMessageW(GetDlgItem(window, 201), LVM_GETCOLUMNWIDTH, index, 0);
   return geometry;
 }
-void Unshifted(HWND window, const Geometry& expected) {
+void Unshifted(HWND window, const Geometry& expected, const char* phase = "state") {
   const auto actual = Bounds(window);
   Require(Equal(expected.outer, actual.outer) && Equal(expected.client, actual.client),
       "state changed the window size or position");
@@ -136,6 +145,7 @@ void Unshifted(HWND window, const Geometry& expected) {
   for (const auto& [control, rect] : expected.controls) {
     const auto found = actual.controls.find(control);
     if (found == actual.controls.end() || !Equal(rect, found->second)) {
+      std::cerr << "Geometry phase: " << phase << '\n';
       wchar_t kind[80]{}; GetClassNameW(control, kind, 80);
       std::wcerr << L"Moved control " << GetDlgCtrlID(control) << L" (" << kind << L"): "
           << rect.left << L"," << rect.top << L"," << rect.right << L"," << rect.bottom;
@@ -145,6 +155,41 @@ void Unshifted(HWND window, const Geometry& expected) {
       throw std::runtime_error("state moved or resized a control");
     }
   }
+}
+void FitsCurrentWorkArea(HWND window, std::initializer_list<int> controls) {
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  } dpi_scope;
+  MONITORINFO monitor{sizeof(monitor)}; RECT outer{}, client{};
+  Require(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)
+      && GetWindowRect(window, &outer) && GetClientRect(window, &client), "native work-area bounds unavailable");
+  Require(outer.left >= monitor.rcWork.left && outer.top >= monitor.rcWork.top
+      && outer.right <= monitor.rcWork.right && outer.bottom <= monitor.rcWork.bottom,
+      "fitted native window extends outside the current work area");
+  MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&client), 2);
+  for (const auto id : controls) {
+    RECT control{}; Require(GetWindowRect(GetDlgItem(window, id), &control), "native footer/status control unavailable");
+    Require(control.left >= client.left && control.top >= client.top
+        && control.right <= client.right && control.bottom <= client.bottom,
+        "fitted native window clips a footer/status/control rectangle");
+  }
+}
+void PresentationEventsStayFixed(HWND window, const Geometry& expected) {
+  SendMessageW(window, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+  Unshifted(window, expected, "WM_SETTINGCHANGE");
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  };
+  {
+    DpiScope dpi_scope;
+    RECT suggested{}; Require(GetWindowRect(window, &suggested), "current-DPI bounds unavailable");
+    const auto dpi = GetDpiForWindow(window);
+    Require(dpi != 0, "current window DPI unavailable");
+    SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+  }
+  Unshifted(window, expected, "WM_DPICHANGED");
 }
 void FixedHeaderGestures(HWND window, const Geometry& expected) {
   const auto header = reinterpret_cast<HWND>(SendMessageW(GetDlgItem(window, 201), LVM_GETHEADER, 0, 0));
@@ -163,6 +208,52 @@ void FixedHeaderGestures(HWND window, const Geometry& expected) {
   SendMessageW(header, WM_LBUTTONDBLCLK, MK_LBUTTON, divider);
   SendMessageW(header, WM_LBUTTONUP, 0, divider);
   Unshifted(window, expected);
+}
+void MaintenanceWorkAreaMatrix() {
+  using namespace stfc::profiles::windows_ui;
+  constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  for (const auto work : {SIZE{1366, 768}, SIZE{1920, 1080}}) {
+    for (const auto percent : {125, 150, 175, 200}) {
+      const auto dpi = static_cast<UINT>(96 * percent / 100);
+      RECT frame{};
+      Require(AdjustWindowRectExForDpi(&frame, style, FALSE, WS_EX_APPWINDOW, dpi), "virtual session frame metrics unavailable");
+      const auto frame_width = frame.right - frame.left, frame_height = frame.bottom - frame.top;
+      const auto work_height = work.cy - MulDiv(48, dpi, 96);
+      const auto available = AvailableForWorkArea({20, 30, 20 + work.cx, 30 + work_height}, dpi, frame_width, frame_height);
+      const MaintenanceLayout layout(available);
+      Require(layout.width <= available.width && layout.height <= available.height,
+          "chosen session client exceeds the available work area");
+      const auto client_width = std::min(MulDiv(layout.width, dpi, 96), static_cast<int>(work.cx - frame_width));
+      const auto client_height = std::min(MulDiv(layout.height, dpi, 96), static_cast<int>(work_height - frame_height));
+      const auto visible = [&](Box box) {
+        Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0,
+            "session fitted layout produced a missing or inverted control");
+        Require(MulDiv(box.x, dpi, 96) + MulDiv(box.width, dpi, 96) <= client_width
+            && MulDiv(box.y, dpi, 96) + MulDiv(box.height, dpi, 96) <= client_height,
+            "session fitted layout clips a control at the selected scale");
+      };
+      for (const auto box : {layout.installation, layout.summary, layout.table, layout.status_label,
+                            layout.status, layout.progress, layout.reopen, layout.refresh,
+                            layout.cancel, layout.primary}) visible(box);
+      for (const auto box : layout.cards) visible(box);
+      int columns = 0;
+      for (const auto width : layout.columns) { Require(width > 0, "fitted session column disappeared"); columns += width; }
+      Require(columns <= layout.table.width - 12, "fitted session columns consume the reserved scroll rail");
+      Require(layout.refresh.x + layout.refresh.width <= layout.cancel.x
+          && layout.cancel.x + layout.cancel.width <= layout.primary.x,
+          "session fitted footer actions overlap");
+      Require(layout.status.y + layout.status.height <= layout.progress.y
+          && layout.progress.y + layout.progress.height <= layout.reopen.y
+          && layout.reopen.y + layout.reopen.height <= layout.footer
+          && layout.primary.y >= layout.footer && layout.cancel.y >= layout.footer
+          && layout.refresh.y >= layout.footer,
+          "session fitted status, reopening choice and footer regions overlap");
+    }
+  }
+  bool refused = false;
+  try { (void)MaintenanceLayout(ClientSize{440, 287}); } catch (const std::exception&) { refused = true; }
+  Require(refused, "unusable session height produced a clipped window instead of a refusal");
+  std::cout << "Session work-area matrix passed: 1366x768/1920x1080 at125/150/175/200 percent\n";
 }
 std::string LongError() {
   std::string text = "Long fixture error: ";
@@ -265,6 +356,7 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& report, bool fai
 
 int main(int argc, char** argv) try {
   const std::string mode = argc == 2 ? argv[1] : "update-retry";
+  if (mode == "layout-stability") MaintenanceWorkAreaMatrix();
   fixture_mode = mode;
   ui_thread = GetCurrentThreadId();
   WindowsMaintenanceOptions options; options.update = true; options.target_label = "fixture";
@@ -298,12 +390,16 @@ int main(int argc, char** argv) try {
     const auto count = mode == "layout-stability" ? 34 : 13;
     const auto action_label = L"Update and restart " + std::to_wstring(count);
     Wait([&] { return IsWindowEnabled(action) && Text(action) == action_label; });
-    Unshifted(window, geometry);
+    Unshifted(window, geometry, "loaded");
     Require(SendMessageW(GetDlgItem(window, 201), LVM_GETITEMCOUNT, 0, 0) == count, "list did not display the captured sessions");
     Require(Text(GetDlgItem(window, 202)).find(mode == "layout-stability" ? L"33 profiles + 1 ordinary" : L"12 profiles + 1 ordinary") != std::wstring::npos,
         "summary did not include the ordinary session");
     Require(Text(action) == action_label, "confirmation did not disclose total affected sessions");
-    if (mode == "layout-stability") FixedHeaderGestures(window, geometry);
+    if (mode == "layout-stability") {
+      FitsCurrentWorkArea(window, {201, 202, 203, 204, 205, 206, 207, 208, 209, 210});
+      PresentationEventsStayFixed(window, geometry);
+      FixedHeaderGestures(window, geometry);
+    }
     Capture(window);
     if (mode == "cancel") {
       const auto cancel = GetDlgItem(window, 207);
@@ -358,6 +454,8 @@ int main(int argc, char** argv) try {
       Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && Text(GetDlgItem(window, 203)).find(L"Long fixture error") != std::wstring::npos; });
       Require(!IsWindowEnabled(action) && applies == 0 && starts == 0, "long acceptance error continued the operation");
       Require(Text(GetDlgItem(window, 203)).size() > 1000, "long error was not retained for reading");
+      ScrollableDiagnostic(GetDlgItem(window, 203));
+      Capture(window, L"STFC_UI_FIXTURE_DIAGNOSTIC_CAPTURE");
     } else if (mode == "continuation-loss") {
       Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && Text(GetDlgItem(window, 203)).find(L"Synthetic continuation loss") != std::wstring::npos; });
       Require(!IsWindowEnabled(action), "lost continuation offered stale-plan retry");

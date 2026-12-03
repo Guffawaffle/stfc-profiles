@@ -2,12 +2,14 @@
 // catalog, game process, preferences, or installation contents are accessed.
 #include "stfc_profiles/windows_launcher.h"
 #include "stfc_profiles/catalog.h"
+#include "../adapters/windows_launcher/layout.h"
 #include <Windows.h>
 #include <gdiplus.h>
 #include <nlohmann/json.hpp>
 #include <atomic>
 #include <future>
 #include <iostream>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <thread>
@@ -45,9 +47,9 @@ std::wstring Text(HWND control) {
   text.resize(GetWindowTextW(control, text.data(), static_cast<int>(text.size())));
   return text;
 }
-void Capture(HWND window) {
+void Capture(HWND window, const wchar_t* variable = L"STFC_UI_FIXTURE_CAPTURE") {
   wchar_t path[32768]{};
-  const auto length = GetEnvironmentVariableW(L"STFC_UI_FIXTURE_CAPTURE", path, 32768);
+  const auto length = GetEnvironmentVariableW(variable, path, 32768);
   if (!length) return;
   Require(length < 32768, "fixture capture path is too long");
   struct DpiScope {
@@ -86,6 +88,13 @@ void Capture(HWND window) {
     return;
   }
   throw std::runtime_error("fixture PNG encoder unavailable");
+}
+void ScrollableDiagnostic(HWND control) {
+  Require(SendMessageW(control, EM_GETLINECOUNT, 0, 0) > 3, "long diagnostic did not expose multiple lines");
+  SendMessageW(control, EM_LINESCROLL, 0, -32767);
+  Require(SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) == 0, "diagnostic could not return to its first line");
+  SendMessageW(control, EM_SCROLL, SB_PAGEDOWN, 0);
+  Require(SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) > 0, "native scrolling could not read the long diagnostic");
 }
 HWND Focused() {
   GUITHREADINFO info{sizeof(info)};
@@ -150,6 +159,41 @@ void Unshifted(HWND window, const Geometry& expected) {
     }
   }
 }
+void FitsCurrentWorkArea(HWND window, std::initializer_list<int> controls) {
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  } dpi_scope;
+  MONITORINFO monitor{sizeof(monitor)}; RECT outer{}, client{};
+  Require(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)
+      && GetWindowRect(window, &outer) && GetClientRect(window, &client), "native work-area bounds unavailable");
+  Require(outer.left >= monitor.rcWork.left && outer.top >= monitor.rcWork.top
+      && outer.right <= monitor.rcWork.right && outer.bottom <= monitor.rcWork.bottom,
+      "fitted native window extends outside the current work area");
+  MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&client), 2);
+  for (const auto id : controls) {
+    RECT control{}; Require(GetWindowRect(GetDlgItem(window, id), &control), "native footer/status control unavailable");
+    Require(control.left >= client.left && control.top >= client.top
+        && control.right <= client.right && control.bottom <= client.bottom,
+        "fitted native window clips a footer/status/control rectangle");
+  }
+}
+void PresentationEventsStayFixed(HWND window, const Geometry& expected) {
+  SendMessageW(window, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+  Unshifted(window, expected);
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  };
+  {
+    DpiScope dpi_scope;
+    RECT suggested{}; Require(GetWindowRect(window, &suggested), "current-DPI bounds unavailable");
+    const auto dpi = GetDpiForWindow(window);
+    Require(dpi != 0, "current window DPI unavailable");
+    SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+  }
+  Unshifted(window, expected);
+}
 HWND FixtureWindow() {
   for (auto window = GetTopWindow(nullptr); window; window = GetNextWindow(window, GW_HWNDNEXT)) {
     DWORD process = 0; GetWindowThreadProcessId(window, &process);
@@ -167,6 +211,49 @@ Json Entry(const char* id, std::string name, const char* kind, const char* activ
   return {{"id", id}, {"name", std::move(name)}, {"kind", kind}, {"activity", activity}, {"revision", "fixture"}};
 }
 struct Admission final : stfc::profiles::LauncherAdmission {};
+void PickerWorkAreaMatrix() {
+  using namespace stfc::profiles::windows_ui;
+  constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  for (const auto work : {SIZE{1366, 768}, SIZE{1920, 1080}}) {
+    for (const auto percent : {125, 150, 175, 200}) {
+      const auto dpi = static_cast<UINT>(96 * percent / 100);
+      RECT frame{};
+      Require(AdjustWindowRectExForDpi(&frame, style, FALSE, WS_EX_APPWINDOW, dpi), "virtual picker frame metrics unavailable");
+      const auto frame_width = frame.right - frame.left, frame_height = frame.bottom - frame.top;
+      const auto work_height = work.cy - MulDiv(48, dpi, 96);
+      const auto available = AvailableForWorkArea({20, 30, 20 + work.cx, 30 + work_height}, dpi, frame_width, frame_height);
+      const PickerLayout layout(available);
+      Require(layout.width <= available.width && layout.height <= available.height,
+          "chosen picker client exceeds the available work area");
+      const auto client_width = std::min(MulDiv(layout.width, dpi, 96), static_cast<int>(work.cx - frame_width));
+      const auto client_height = std::min(MulDiv(layout.height, dpi, 96), static_cast<int>(work_height - frame_height));
+      const auto visible = [&](Box box) {
+        Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0,
+            "picker fitted layout produced a missing or inverted control");
+        Require(MulDiv(box.x, dpi, 96) + MulDiv(box.width, dpi, 96) <= client_width
+            && MulDiv(box.y, dpi, 96) + MulDiv(box.height, dpi, 96) <= client_height,
+            "picker fitted layout clips a control at the selected scale");
+      };
+      for (const auto box : {layout.profile_label, layout.name_label, layout.name, layout.create, layout.rename,
+                            layout.status_label, layout.status, layout.progress, layout.refresh,
+                            layout.primary, layout.installation, layout.name_field}) visible(box);
+      for (const auto box : layout.cards) visible(box);
+      // The combo's requested height includes its transient drop-down; only its
+      // fixed closed selection surface belongs to the permanent form geometry.
+      auto closed_combo = layout.combo; closed_combo.height = 36; visible(closed_combo);
+      Require(layout.refresh.x + layout.refresh.width <= layout.primary.x,
+          "picker fitted footer actions overlap");
+      Require(layout.status.y + layout.status.height <= layout.progress.y
+          && layout.progress.y + layout.progress.height <= layout.footer
+          && layout.primary.y >= layout.footer && layout.refresh.y >= layout.footer,
+          "picker fitted status and footer regions overlap");
+    }
+  }
+  bool refused = false;
+  try { (void)PickerLayout(ClientSize{439, 288}); } catch (const std::exception&) { refused = true; }
+  Require(refused, "unusable picker width produced a clipped window instead of a refusal");
+  std::cout << "Picker work-area matrix passed: 1366x768/1920x1080 at125/150/175/200 percent\n";
+}
 } // namespace
 
 namespace stfc::profiles {
@@ -199,6 +286,7 @@ std::string ExecuteCatalogRequest(std::string_view request) {
 } // namespace stfc::profiles
 
 int main() try {
+  PickerWorkAreaMatrix();
   ui_thread = GetCurrentThreadId();
   auto controller = std::async(std::launch::async, [] {
     HWND window = nullptr;
@@ -212,6 +300,8 @@ int main() try {
       allow_inspection = true;
       Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
       Unshifted(window, geometry);
+      FitsCurrentWorkArea(window, {101, 102, 103, 104, 105, 106, 107, 110, 112});
+      PresentationEventsStayFixed(window, geometry);
       Require(IsWindowEnabled(play) && SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0,
           "ordinary launch was not the initial explicit row");
       for (int id = 101; id != 107; ++id)
@@ -252,6 +342,8 @@ int main() try {
       const auto status_style = GetWindowLongPtrW(GetDlgItem(window, 107), GWL_STYLE);
       Require((status_style & ES_READONLY) && (status_style & ES_MULTILINE) && (status_style & WS_VSCROLL),
           "long diagnostic is not in a fixed scrollable read-only multiline control");
+      ScrollableDiagnostic(GetDlgItem(window, 107));
+      Capture(window, L"STFC_UI_FIXTURE_DIAGNOSTIC_CAPTURE");
       Unshifted(window, geometry);
       reply_mode = 2;
       SendMessageW(refresh, BM_CLICK, 0, 0);

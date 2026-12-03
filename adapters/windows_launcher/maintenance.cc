@@ -3,6 +3,7 @@
 #include "stfc_profiles/windows_maintenance.h"
 #include "stfc_profiles/catalog.h"
 #include "theme.h"
+#include "layout.h"
 
 #include <Windows.h>
 #include <commctrl.h>
@@ -23,8 +24,6 @@ enum class Operation { Inspect, Run, Restore, Retry };
 constexpr int logical_width = 900, logical_height = 636;
 constexpr int installation_path = 209;
 constexpr int status_label = 210;
-constexpr windows_ui::Box session_card{24, 144, 852, 240};
-constexpr windows_ui::Box status_card{24, 400, 852, 88};
 
 std::wstring Wide(std::string_view text) {
   if (text.empty()) return {};
@@ -48,6 +47,7 @@ struct Window {
   std::filesystem::path root, game;
   WindowsMaintenanceOptions options;
   windows_ui::Theme theme;
+  windows_ui::MaintenanceLayout layout{windows_ui::ClientSize{900,636}};
   std::unique_ptr<MaintenanceCoordinator> coordinator;
   std::thread worker;
   std::mutex mutex;
@@ -75,37 +75,37 @@ void Status(HWND window, const std::wstring& text) { Status(window, text.c_str()
 
 void Layout(HWND window, Window& state) {
   using windows_ui::Font;
+  const auto& layout=state.layout;
   const auto place = [&](int id, windows_ui::Box box, Font font = Font::Body) {
     state.theme.Place(GetDlgItem(window, id), box, font);
   };
-  place(installation_path, {24, 108, 852, 20}, Font::Small);
-  place(summary, {44, 158, 812, 22}, Font::Strong);
-  place(sessions, {40, 192, 820, 176});
-  place(status_label, {44, 412, 812, 18}, Font::Small);
-  place(status, {44, 436, 812, 36});
-  place(progress, {24, 504, 852, 6});
-  place(reopen, {24, 524, 500, 22});
-  place(refresh, {24, 568, 112, 40}, Font::Strong);
-  place(cancel, {498, 568, 116, 40}, Font::Strong);
-  place(confirm, {630, 564, 246, 48}, Font::Strong);
+  place(installation_path, layout.installation, Font::Small);place(summary, layout.summary, Font::Strong);
+  place(sessions, layout.table);place(status_label, layout.status_label, Font::Small);place(status, layout.status);
+  SetDlgItemTextW(window,status_label,layout.dense?L"STATUS":L"SESSION STATUS");
+  place(progress, layout.progress);place(reopen, layout.reopen);place(refresh, layout.refresh, Font::Strong);
+  place(cancel, layout.cancel, Font::Strong);place(confirm, layout.primary, Font::Strong);
   const auto list = GetDlgItem(window, sessions);
   // Count, text, progress and scroll-bar changes never auto-size a column.
-  constexpr int widths[] = {248, 82, 80, 126, 252};
   for (int column = 0; column != 5; ++column)
-    SendMessageW(list, LVM_SETCOLUMNWIDTH, column, state.theme.Px(widths[column]));
+    SendMessageW(list, LVM_SETCOLUMNWIDTH, column, state.theme.Px(layout.columns[column]));
   state.theme.StyleList(list);
+  ShowScrollBar(list, SB_VERT, TRUE);
   const auto header = reinterpret_cast<HWND>(SendMessageW(list, LVM_GETHEADER, 0, 0));
   state.theme.SetFont(header, Font::Small);
   // Header font changes otherwise defer their height calculation until the
   // first row arrives, shifting the loading table by a few pixels.
   RECT client{}; GetClientRect(list, &client);
-  SendMessageW(list, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+  client.right=state.theme.Px(layout.table.width)-GetSystemMetricsForDpi(SM_CXVSCROLL,state.theme.dpi);
   WINDOWPOS header_position{};
   HDLAYOUT header_layout{&client, &header_position};
   if (SendMessageW(header, HDM_LAYOUT, 0, reinterpret_cast<LPARAM>(&header_layout)))
     SetWindowPos(header, header_position.hwndInsertAfter, header_position.x, header_position.y,
                  header_position.cx, header_position.cy, header_position.flags | SWP_NOACTIVATE);
   ShowScrollBar(GetDlgItem(window, status), SB_VERT, TRUE);
+}
+void FitLayout(HWND window, Window& state) {
+  state.layout=windows_ui::MaintenanceLayout(state.theme.AvailableClient(window));
+  state.theme.SizeWindow(window,state.layout.width,state.layout.height);
 }
 
 void Queue(HWND window, Window& state, Event event) {
@@ -232,6 +232,7 @@ void Populate(HWND window, Window& state) {
     if (current_top != top_row) SendMessageW(list, LVM_SCROLL, 0, (top_row - current_top) * row_height);
   }
   state.rendered = std::move(rendered);
+  ShowScrollBar(list, SB_VERT, TRUE);
   SendMessageW(list, WM_SETREDRAW, TRUE, 0);
   InvalidateRect(list, nullptr, TRUE);
   const auto count = state.plan.sessions.size();
@@ -349,8 +350,9 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
       const auto subtitle = state->options.update
           ? L"One installation update. The same profiles when you return."
           : L"Return to the sessions you have open. Other profiles stay closed.";
-      state->theme.Paint(window, {session_card, status_card}, 552, state->options.appearance,
-                         title, subtitle, L"SESSION CONTROL");
+      const auto& layout=state->layout;
+      state->theme.Paint(window, {layout.cards[0],layout.cards[1]}, layout.footer, state->options.appearance,
+                         title, subtitle, L"SESSION CONTROL",{},layout.compact);
       return 0;
     }
     if (state && message == WM_ERASEBKGND) return 1;
@@ -362,13 +364,14 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     }
     if (state && message == WM_DPICHANGED) {
       state->theme.DpiChanged(window, wparam, lparam);
-      state->theme.SizeWindow(window, logical_width, logical_height);
+      FitLayout(window,*state);
       Layout(window, *state);
       InvalidateRect(window, nullptr, TRUE);
       return 0;
     }
     if (state && (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED)) {
       state->theme.Attach(window);
+      FitLayout(window,*state);
       Layout(window, *state);
       RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
       return 0;
@@ -481,11 +484,10 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
       title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
       bounds.right - bounds.left, bounds.bottom - bounds.top, nullptr, nullptr, type.hInstance, &state);
   if (!window) throw std::runtime_error("The session window could not open.");
-  state.theme.Attach(window);
-  state.theme.SizeWindow(window, logical_width, logical_height);
   if (large_icon) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large_icon));
   if (small_icon) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
   try {
+    state.theme.Attach(window);FitLayout(window,state);
     using windows_ui::Font;
     auto& theme = state.theme;
     theme.Muted(theme.Control(window, L"STATIC", game_directory.c_str(), installation_path,
