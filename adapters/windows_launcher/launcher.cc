@@ -2,6 +2,7 @@
 #include "stfc_profiles/windows_launcher.h"
 #include "stfc_profiles/catalog.h"
 #include <Windows.h>
+#include <shobjidl.h>
 #include <nlohmann/json.hpp>
 #include <array>
 #include <exception>
@@ -157,10 +158,21 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
 }
 } // namespace
 void ShowWindowsLauncher(const std::filesystem::path& game_directory,
-    std::function<std::unique_ptr<LauncherAdmission>()> admit_launch) {
+    std::function<std::unique_ptr<LauncherAdmission>()> admit_launch,
+    const WindowsLauncherAppearance& appearance) {
   if (!game_directory.is_absolute() || !admit_launch) throw std::invalid_argument("The launcher requires an explicit installation and runtime admission.");
   Window state; state.game = game_directory; state.admit = std::move(admit_launch);
+  if (!appearance.app_user_model_id.empty())
+    (void)SetCurrentProcessExplicitAppUserModelID(appearance.app_user_model_id.c_str());
+  auto icon = [&](int width, int height) -> HICON {
+    if (!appearance.icon_module || appearance.icon_resource <= 0) return nullptr;
+    return static_cast<HICON>(LoadImageW(appearance.icon_module, MAKEINTRESOURCEW(appearance.icon_resource),
+        IMAGE_ICON, width, height, LR_SHARED));
+  };
+  const auto large_icon = icon(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+  const auto small_icon = icon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
   WNDCLASSW type{}; type.lpfnWndProc = Procedure; type.hInstance = GetModuleHandleW(nullptr);
+  type.hIcon = large_icon;
   type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
   type.lpszClassName = L"STFCProfilesLauncherV1";
   if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) throw std::runtime_error("The profile window could not be registered.");
@@ -168,6 +180,8 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
       WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 640, 390,
       nullptr, nullptr, type.hInstance, &state);
   if (!window) throw std::runtime_error("The profile window could not open.");
+  if (large_icon) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large_icon));
+  if (small_icon) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
   auto control = [&](const wchar_t* kind, const wchar_t* text, int id, DWORD style, int x, int y, int width, int height) {
     const auto child = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, x, y, width, height,
         window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), type.hInstance, nullptr);

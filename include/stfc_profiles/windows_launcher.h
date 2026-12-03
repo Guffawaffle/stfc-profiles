@@ -1,9 +1,11 @@
 #pragma once
 
 #if _WIN32
+#include <Windows.h>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace stfc::profiles {
 // A producer validates and retains its exact installed runtime under the
@@ -11,7 +13,15 @@ namespace stfc::profiles {
 struct LauncherAdmission {
   virtual ~LauncherAdmission() = default;
 };
+// Producer-owned artwork and identity. Resource handles remain owned by their
+// module for the duration of this blocking view; the shared adapter owns no branding.
+struct WindowsLauncherAppearance {
+  HINSTANCE icon_module = nullptr;
+  int icon_resource = 0;
+  std::wstring app_user_model_id;
+};
 void ShowWindowsLauncher(const std::filesystem::path& game_directory,
-    std::function<std::unique_ptr<LauncherAdmission>()> admit_launch);
+    std::function<std::unique_ptr<LauncherAdmission>()> admit_launch,
+    const WindowsLauncherAppearance& appearance = {});
 } // namespace stfc::profiles
 #endif

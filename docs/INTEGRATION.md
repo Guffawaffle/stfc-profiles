@@ -56,6 +56,10 @@ and a runtime-admission callback through `windows_launcher.h`. The view retains
 the returned admission through launch readiness. The producer owns its binary
 trust checks; the shared core owns catalog and session admission. This adapter
 has no dependency on mod settings, feature globals or logging.
+The optional `WindowsLauncherAppearance` carries the producer's icon resource
+module/ID and taskbar application identity. The view applies native small/large
+window icons and sets the taskbar identity before showing UI. Artwork stays with
+the producer; the shared adapter contains no product branding or asset paths.
 
 Configuration Save/Restore and runtime configuration writes need the separate
 [canonical writer admission contract](CONFIGURATION_WRITER_CONTRACT.md), including
