@@ -89,6 +89,7 @@ struct Fixture {
     fs::create_directories(cwd);
     fs::copy_file(Self(), game / "prime.exe");
     SetEnvironmentVariableW(L"STFC_MAINTENANCE_FIXTURE_ROOT", catalog.c_str());
+    (void)Call({{"operation", "list"}}); // Explicit setup; observation must not initialize storage.
   }
   ~Fixture() {
     for (auto h : children) {
@@ -224,6 +225,62 @@ void OrdinaryRestartAndContinuation() {
   c.Release();
   Throws([&] { continuation.Restart({}, true); }, "Released maintenance authorization stayed usable");
   std::cout << "Stopped callback, authenticated continuation, ordinary restart and no-duplicate retry passed\n";
+}
+void OrdinaryActivityObservation() {
+  Fixture f;
+  (void)f.Call({{"operation", "ensure-default"}});
+  const auto state = [&] { return f.Call({{"operation", "launcher-state"}, {"gameDirectory", Utf8(f.game)}}); };
+  const auto wait = [&](const char* expected, std::string_view named = {}) {
+    for (int i = 0; i < 100; ++i) {
+      const auto reply = state();
+      bool ready = named.empty();
+      for (const auto& row : reply.at("profiles"))
+        if (row.at("id").get_ref<const std::string&>() == named && row.at("activity") == "running") ready = true;
+      if (reply.at("ordinaryActivity") == expected && ready) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
+    throw std::runtime_error("ordinary activity did not reflect the disposable process");
+  };
+  const auto stop = [&](DWORD pid) {
+    const auto handle = f.children.back();
+    Check(GetProcessId(handle) == pid && WaitForSingleObject(handle, 0) == WAIT_TIMEOUT,
+          "disposable observation child identity changed");
+    Check(TerminateProcess(handle, 0) && WaitForSingleObject(handle, 5000) == WAIT_OBJECT_0,
+          "disposable observation child did not exit");
+  };
+  wait("stopped");
+  for (const auto* arguments : {L"", L" --tracking_payload \"-stfc-profile\" --xsolla-locale en-US",
+                                L" --future-client-switch value"}) {
+    const auto pid = f.Start(arguments);
+    wait("running");
+    stop(pid);
+    wait("stopped");
+  }
+  const auto id = f.Profile(77);
+  const auto named = f.Start(L" -stfc-profile " + std::wstring(id.begin(), id.end()));
+  wait("stopped", id);
+  stop(named);
+  wait("stopped");
+  for (const auto& arguments : {std::wstring{L" --fixture raw -stfc-profile invalid"},
+                                L" --fixture raw -stfc-profile " + std::wstring(id.begin(), id.end())}) {
+    const auto pid = f.Start(arguments);
+    wait("unavailable"); // Invalid or unadmitted named requests never become ordinary absence.
+    stop(pid);
+    wait("stopped");
+  }
+  const auto absent = f.root / "absent-catalog";
+  Throws([&] { (void)ObserveInstallationSessions(absent, f.game); }, "absent catalog was implicitly initialized");
+  Check(!fs::exists(absent), "read-only process observation created an absent catalog");
+  const auto partial = f.root / "partial-catalog";
+  fs::create_directories(partial / "profiles");
+  Throws([&] { (void)ObserveInstallationSessions(partial, f.game); }, "partial catalog was implicitly initialized");
+  Check(!fs::exists(partial / "archives") && !fs::exists(partial / ".locks"),
+        "read-only process observation completed a partial catalog");
+  Fixture other;
+  const auto other_pid = other.Start();
+  wait("stopped");
+  Check(GetProcessId(other.children.back()) == other_pid, "other-installation fixture lost its identity");
+  std::cout << "Ordinary observation: external start/exit, named-only, official/unknown args, unadmitted route, other installation and read-only catalog passed\n";
 }
 void OfficialLauncherRestart() {
   Fixture f;
@@ -410,6 +467,7 @@ int main(int argc, char** argv) {
     PlanCapacity();
     ThirteenSessions();
     OrdinaryRestartAndContinuation();
+    OrdinaryActivityObservation();
     OfficialLauncherRestart();
     InvalidRoute();
     CancelAndCloseTimeout();

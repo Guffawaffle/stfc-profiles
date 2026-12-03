@@ -132,17 +132,18 @@ void Select(HWND window, Window& state, bool edit_name = true, bool replace_stat
   if (!replace_status)
     return;
   Text(window,
-       entry.at("kind") == "windows-user" ? L"Uses your existing Windows login and normal game settings."
-       : activity == "running"            ? L"This profile is already running."
+       activity == "running" ? (entry.at("kind") == "windows-user" ? L"Your ordinary game is already running."
+                                                                  : L"This profile is already running.")
        : activity == "unavailable"
            ? L"This profile needs attention. Refresh before launching."
+       : entry.at("kind") == "windows-user" ? L"Uses your existing Windows login and normal game settings."
            : L"Uses this profile's saved login, settings and sign-in browser. A new profile starts at sign-in.");
 }
 std::wstring Label(const Json& entry) {
   auto label = entry.at("name").get<std::string>();
   if (entry.at("kind") == "windows-user")
     label += " (existing setup)";
-  else if (entry.value("activity", std::string{}) == "running")
+  if (entry.value("activity", std::string{}) == "running")
     label += " (running)";
   else if (entry.value("activity", std::string{}) == "unavailable")
     label += " (needs attention)";
@@ -228,7 +229,7 @@ void Observe(HWND window, Window& state, bool fresh = false) {
       try {
         // Idle observation must not create Default or take over a player's
         // diagnostic. Explicit Refresh continues to report catalog failures.
-        state.observation_reply = Call({{"operation", "launcher-state"}});
+        state.observation_reply = Call({{"operation", "launcher-state"}, {"gameDirectory", PathText(state.game)}});
       } catch (...) {
       }
       PostMessageW(window, completed, 0, 0);
@@ -289,7 +290,7 @@ void Begin(HWND window, Window& state, Json request) {
           if (result.contains("profile"))
             state.completed_selection = result.at("profile").at("id").get<std::string>();
         }
-        state.reply = Call({{"operation", "launcher-state"}, {"ensureDefault", true}});
+        state.reply = Call({{"operation", "launcher-state"}, {"ensureDefault", true}, {"gameDirectory", PathText(state.game)}});
       } catch (const std::exception& error) {
         state.error = error.what();
       } catch (...) {

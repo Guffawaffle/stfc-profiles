@@ -84,6 +84,11 @@ private:
 // adapter. Ordinary startup remains ordinary and never claims profile readiness.
 std::string MaintenanceAuthorizationFromEnvironment();
 #if _WIN32
+// Read-only processes for the current Windows user in one explicit physical
+// installation. Profile IDs describe argv requests; callers must match live
+// catalog receipts before treating them as admitted named sessions.
+std::vector<MaintenanceSession> ObserveInstallationSessions(const std::filesystem::path& root,
+                                                           const std::filesystem::path& game_directory);
 std::vector<wchar_t> MaintenanceChildEnvironment(std::string_view authorization);
 #endif
 

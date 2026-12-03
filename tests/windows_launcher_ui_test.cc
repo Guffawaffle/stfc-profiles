@@ -26,6 +26,7 @@ constexpr char running_id[] = "33333333333333333333333333333333";
 std::atomic<DWORD> ui_thread = 0;
 std::atomic_int requests = 0, admissions = 0, launches = 0, reply_mode = 0;
 std::atomic_int quiet_requests = 0, default_requests = 0, active_requests = 0;
+std::atomic_int ordinary_activity = 0;
 std::atomic_bool externally_running = true;
 std::atomic_bool inspecting = false, allow_inspection = false, launched = false;
 std::atomic_bool pause_refresh = false, refresh_waiting = false, allow_refresh = false;
@@ -404,6 +405,35 @@ std::wstring Row(HWND combo, int index) {
   text.resize(static_cast<std::size_t>(length));
   return text;
 }
+void QuietOrdinaryChanges(HWND window, const Geometry& geometry) {
+  const auto defaults_before = default_requests.load(), launches_before = launches.load();
+  const auto combo = GetDlgItem(window, 101), edit = GetDlgItem(window, 102), play = GetDlgItem(window, 103);
+  Select(window, 0);
+  SetWindowTextW(edit, L"Unfinished ordinary label");
+  SendMessageW(edit, EM_SETSEL, 2, 7);
+  Focus(edit);
+  for (int activity : {1, 2, 0}) {
+    ordinary_activity = activity;
+    Wait([&] {
+      const auto label = Row(combo, 0);
+      return activity == 1 ? !IsWindowEnabled(play) && label == L"Default (existing setup) (running)"
+           : activity == 2 ? !IsWindowEnabled(play) && label == L"Default (existing setup) (needs attention)"
+                           : IsWindowEnabled(play) && label == L"Default (existing setup)";
+    }, "ordinary external activity did not reconcile automatically");
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+    Require(Text(edit) == L"Unfinished ordinary label" && start == 2 && end == 7 && Focused() == edit &&
+                SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0,
+            "ordinary observation changed selection, draft or focus");
+    if (activity == 1)
+      Require(Text(GetDlgItem(window, 107)) == L"Your ordinary game is already running.",
+              "Default kind hid the observed running status");
+    Unshifted(window, geometry);
+  }
+  Require(default_requests == defaults_before && launches == launches_before,
+          "ordinary observation wrote Default or launched a game");
+  std::cout << "Ordinary activity: external start/exit, unavailable, fixed geometry and preserved draft/focus passed\n";
+}
 void QuietSessionChanges(HWND window, const Geometry& geometry) {
   const auto defaults_before = default_requests.load();
   const auto combo = GetDlgItem(window, 101), edit = GetDlgItem(window, 102), play = GetDlgItem(window, 103),
@@ -576,6 +606,7 @@ std::string ExecuteCatalogRequest(std::string_view request) {
     return Json{{"ok", true}, {"profile", {{"id", stopped_id}}}, {"processId", 2026}, {"readiness", "ready"}}.dump();
   }
   Require(operation == "launcher-state", "fixture received an unexpected mutation");
+  Require(parsed.at("gameDirectory") == "C:/fixture/game", "profile observation lost its explicit installation");
   if (parsed.value("ensureDefault", false))
     ++default_requests;
   else
@@ -590,7 +621,8 @@ std::string ExecuteCatalogRequest(std::string_view request) {
     return Json{{"ok", false}, {"error", {{"message", LongError()}}}}.dump();
   Json profiles = Json::array();
   if (reply_mode != 2) {
-    profiles.push_back(Entry(ordinary_id, "Default", "windows-user", "ordinary"));
+    profiles.push_back(Entry(ordinary_id, "Default", "windows-user",
+      ordinary_activity == 1 ? "running" : ordinary_activity == 2 ? "unavailable" : "stopped"));
     profiles.push_back(Entry(stopped_id, LongName(), "isolated", launched ? "running" : "stopped"));
     profiles.push_back(Entry(running_id, "Already running", "isolated", externally_running ? "running" : "stopped"));
     if (reply_mode == 3) {
@@ -664,6 +696,7 @@ int main() try {
            "native Enter did not activate the selected primary action");
       Require(admissions == 1, "launch admission did not stay explicit");
       Unshifted(window, geometry);
+      QuietOrdinaryChanges(window, geometry);
       QuietSessionChanges(window, geometry);
       pause_refresh = true;
       refresh_waiting = false;

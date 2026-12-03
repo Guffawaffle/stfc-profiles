@@ -5,6 +5,7 @@
 #include "stfc_profiles/session.h"
 #include "stfc_profiles/profile_label.h"
 #include "../src/catalog_error.h"
+#include "../src/process_activity.h"
 #if __APPLE__
 #include "../src/prefs_crypto.h"
 #endif
@@ -83,6 +84,40 @@ struct Fixture {
                  {"permanent",std::string_view(operation)=="delete"},{"expectedRevision",Find(id,archived).at("revision")}});
   }
 };
+void ProcessActivityArguments()
+{
+  const auto id = std::string(32, 'a');
+  const auto rejected = [](auto action) {
+    try { action(); } catch (const std::exception&) { return; }
+    throw std::runtime_error("ambiguous process arguments were accepted");
+  };
+  Check(detail::ActivityProfile({}).empty(), "empty arguments were not ordinary");
+  Check(detail::ActivityProfile({"--tracking_payload", "-stfc-profile", "--xsolla-locale", "en-US"}).empty(),
+    "opaque official-launcher value became a profile selector");
+  Check(detail::ActivityProfile({"--unknown-flag", "-stfc-profile", id}) == id,
+    "unrelated restart flags hid an explicit named request");
+  for (const auto& arguments : std::vector<std::vector<std::string>>{
+      {"-stfc-profile"}, {"-stfc-profile", "invalid"}, {"-stfc-profile", id, "-stfc-profile", id},
+      {"-stfc-profile=" + id}, {"--tracking_payload"}})
+    rejected([&] { (void)detail::ActivityProfile(arguments); });
+  const std::string executable = "/fixture/game/Star Trek Fleet Command";
+  const auto block = [&](const std::vector<std::string>& arguments) {
+    const int argc = static_cast<int>(arguments.size()) + 1;
+    std::string bytes(sizeof(argc), '\0'); std::memcpy(bytes.data(), &argc, sizeof(argc));
+    bytes += executable; bytes.append(3, '\0'); bytes += executable; bytes += '\0';
+    for (const auto& argument : arguments) { bytes += argument; bytes += '\0'; }
+    bytes += "-stfc-profile"; bytes += '\0'; bytes += id; bytes += '\0'; // Environment is not argv.
+    return bytes;
+  };
+  Check(detail::MacActivityArguments(block({}), executable).empty(), "Mac observer read environment as arguments");
+  const std::vector<std::string> arguments{"--tracking_payload", "", "-stfc-profile", id};
+  Check(detail::MacActivityArguments(block(arguments), executable) == arguments,
+    "Mac observer changed argv values or read beyond argc");
+  rejected([&] { (void)detail::MacActivityArguments("short", executable); });
+  rejected([&] { (void)detail::MacActivityArguments(block({}), "another executable"); });
+  auto truncated = block(arguments); truncated.resize(sizeof(int) + executable.size());
+  rejected([&] { (void)detail::MacActivityArguments(truncated, executable); });
+}
 void LauncherStateAndSelection()
 {
   Fixture f;
@@ -444,6 +479,17 @@ void OrdinaryLaunchDoesNotRequestIsolation()
     Check(fs::exists(marker),"ordinary child did not record its command line");
     std::ifstream stream(marker);std::string text{std::istreambuf_iterator<char>(stream),{}};
     Check(text.find("-stfc-profile")==std::string::npos && text.find("-logFile")==std::string::npos,"ordinary launch activated isolation or profile log routing");
+    const auto running=f.Call({{"apiVersion",2},{"operation","launcher-state"},{"gameDirectory",game.string()}});
+    Check(running.at("ordinaryActivity")=="running" && running.at("profiles")[0].at("activity")=="running",
+      "external ordinary activity was not exposed for the explicit installation");
+    const auto duplicate=f.Call({{"apiVersion",2},{"operation","launcher-launch"},{"id",id},{"gameDirectory",game.string()}});
+    Check(!duplicate.value("ok",false) && duplicate.at("error").at("code")=="already_running",
+      "launcher did not recheck ordinary activity before spawning");
+    std::ofstream(game/"ordinary-release")<<"release";
+    Check(WaitForSingleObject(children.handles.back(),5000)==WAIT_OBJECT_0,"ordinary child failed to stop");
+    const auto stopped=f.Call({{"apiVersion",2},{"operation","launcher-state"},{"gameDirectory",game.string()}});
+    Check(stopped.at("ordinaryActivity")=="stopped", "closed ordinary process remained running");
+    if (attempt==0) fs::remove(game/"ordinary-release");
   }
   Check(fs::is_empty(f.root/"sessions"),"ordinary launch published isolated session authority");
   Check(f.Call({{"apiVersion",2},{"operation","sessions"}}).at("sessions").empty(),"ordinary process falsely reported isolated readiness");
@@ -748,7 +794,7 @@ int main(int argc,char** argv)
     }
 #endif
     if (argc==4 && std::string_view(argv[1])=="--hold-lease") return HoldLease(fs::u8path(argv[2]),argv[3]);
-    LauncherStateAndSelection();CatalogLocationIsReadOnly();ProcessDiagnosticsRetainTheOriginalObservation();LabelsAreExplicitAndAdvisory();
+    ProcessActivityArguments();LauncherStateAndSelection();CatalogLocationIsReadOnly();ProcessDiagnosticsRetainTheOriginalObservation();LabelsAreExplicitAndAdvisory();
     BrowserChoicesAreExplicitAndClosed();BrowserCatalogOptionsFailBeforeStorage();
 #if _WIN32
     DefaultIsTypedMetadataOnly();NativeApiProjectsTypedDefault();InstallationRegistrationsBindPhysicalDirectories();OrdinaryLaunchDoesNotRequestIsolation();

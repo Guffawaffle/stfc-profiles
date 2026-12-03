@@ -2,6 +2,7 @@
 #include "stfc_profiles/catalog.h"
 #include "stfc_profiles/identity.h"
 #include "maintenance_plan.h"
+#include "process_activity.h"
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <TlHelp32.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <sddl.h>
 #include <winternl.h>
 #endif
 
@@ -280,7 +282,7 @@ std::wstring RemoteText(HANDLE process, const UNICODE_STRING& text) {
     Fail("maintenance_route_unknown", "The game's launch route is invalid.");
   return value;
 }
-void Route(HANDLE process, MaintenanceSession& row) {
+void Route(HANDLE process, MaintenanceSession& row, bool restart_route = true) {
 #if defined(_WIN64)
   using Query = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
   const auto query =
@@ -303,8 +305,9 @@ void Route(HANDLE process, MaintenanceSession& row) {
       !ReadProcessMemory(process, reinterpret_cast<const char*>(parameters) + 0x70, &command, sizeof(command), &read) ||
       read != sizeof(command))
     Fail("maintenance_route_unknown", "The game's launch route could not be reconstructed.");
-  const auto directory = RemoteText(process, cwd), line = RemoteText(process, command);
-  row.working_directory = fs::canonical(directory);
+  const auto line = RemoteText(process, command);
+  if (restart_route)
+    row.working_directory = fs::canonical(RemoteText(process, cwd));
   int argc = 0;
   auto argv = CommandLineToArgvW(line.c_str(), &argc);
   if (!argv || argc < 1) {
@@ -313,9 +316,9 @@ void Route(HANDLE process, MaintenanceSession& row) {
     Fail("maintenance_route_unknown", "The game's launch route is invalid.");
   }
   try {
-    if (argc > ArgumentLimit + 1)
+    if (argc > (restart_route ? ArgumentLimit + 1 : 257))
       Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
-    if (!SamePath(fs::canonical(argv[0]), row.executable))
+    if (restart_route && !SamePath(fs::canonical(argv[0]), row.executable))
       Fail("maintenance_route_unknown", "The game's executable route is ambiguous.");
     for (int i = 1; i < argc; ++i)
       row.arguments.push_back(Utf8(fs::path(argv[i])));
@@ -324,22 +327,47 @@ void Route(HANDLE process, MaintenanceSession& row) {
     throw;
   }
   LocalFree(argv);
-  for (std::size_t i = 0; i + 1 < row.arguments.size(); i += 2)
-    if (row.arguments[i] == "-stfc-profile")
-      row.profile_id = row.arguments[i + 1];
-  Args(row.arguments, row.profile_id);
+  row.profile_id = detail::ActivityProfile(row.arguments);
+  if (restart_route)
+    Args(row.arguments, row.profile_id);
 #else
   Fail("unsupported_platform", "Session maintenance requires a native Windows x64 host.");
 #endif
 }
-std::vector<MaintenanceSession> Inventory(const fs::path& root, const fs::path& game, const std::string& physical) {
+bool CurrentUserProcess(HANDLE process) {
+  const auto user = [](HANDLE owner) {
+    HANDLE raw = nullptr;
+    if (!OpenProcessToken(owner, TOKEN_QUERY, &raw))
+      Fail("process_unobservable", "A game process owner could not be inspected.");
+    Handle token(raw);
+    DWORD size = 0;
+    (void)GetTokenInformation(token.value, TokenUser, nullptr, 0, &size);
+    if (size < sizeof(TOKEN_USER) || size > 65536)
+      Fail("process_unobservable", "A game process owner could not be inspected.");
+    std::vector<unsigned char> data(size);
+    if (!GetTokenInformation(token.value, TokenUser, data.data(), size, &size))
+      Fail("process_unobservable", "A game process owner could not be inspected.");
+    LPSTR sid = nullptr;
+    if (!ConvertSidToStringSidA(reinterpret_cast<TOKEN_USER*>(data.data())->User.Sid, &sid))
+      Fail("process_unobservable", "A game process owner could not be inspected.");
+    std::string result(sid);
+    LocalFree(sid);
+    return result;
+  };
+  return user(process) == user(GetCurrentProcess());
+}
+std::vector<MaintenanceSession> Inventory(const fs::path& root, const fs::path& game, const std::string& physical,
+                                        bool activity_only = false) {
   std::vector<MaintenanceSession> rows;
-  Json catalog =
+  Json catalog, sessions;
+  if (!activity_only) {
+    catalog =
       Json::parse(ExecuteCatalogRequest(Json{{"apiVersion", 2}, {"operation", "list"}, {"root", Utf8(root)}}.dump()));
-  Json sessions = Json::parse(
+    sessions = Json::parse(
       ExecuteCatalogRequest(Json{{"apiVersion", 2}, {"operation", "sessions"}, {"root", Utf8(root)}}.dump()));
-  if (!catalog.value("ok", false) || !sessions.value("ok", false))
-    Fail("maintenance_inventory_failed", "The profile catalog could not be inspected.");
+    if (!catalog.value("ok", false) || !sessions.value("ok", false))
+      Fail("maintenance_inventory_failed", "The profile catalog could not be inspected.");
+  }
   Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
   PROCESSENTRY32W entry{sizeof(entry)};
   if (!snapshot || !Process32FirstW(snapshot.value, &entry))
@@ -361,6 +389,8 @@ std::vector<MaintenanceSession> Inventory(const fs::path& root, const fs::path& 
     InstallationLease observed(root, image.parent_path(), false, true);
     if (observed.PhysicalIdentity() != physical)
       continue;
+    if (activity_only && !CurrentUserProcess(process.value))
+      continue;
     if (rows.size() >= SessionLimit)
       Fail("size_limit", "Too many game sessions for one maintenance operation.");
     MaintenanceSession row;
@@ -369,10 +399,10 @@ std::vector<MaintenanceSession> Inventory(const fs::path& root, const fs::path& 
     row.executable = image;
     row.label = "Ordinary login";
     try {
-      Route(process.value, row);
+      Route(process.value, row, !activity_only);
       if (!SamePath(row.executable, game / "prime.exe"))
         Fail("maintenance_route_unknown", "The physical installation has a different launch spelling.");
-      if (!row.profile_id.empty()) {
+      if (!activity_only && !row.profile_id.empty()) {
         bool admitted = false;
         for (const auto& s : sessions.at("sessions"))
           if (s.value("id", std::string{}) == row.profile_id && s.value("processId", 0u) == row.process_id &&
@@ -506,6 +536,12 @@ MaintenancePlan Decode(std::string_view text) {
 }
 } // namespace
 
+#if _WIN32
+std::vector<MaintenanceSession> ObserveInstallationSessions(const fs::path& root, const fs::path& game) {
+  InstallationLease observed(root, game, false, true);
+  return Inventory(root, observed.Directory(), observed.PhysicalIdentity(), true);
+}
+#endif
 struct MaintenanceCoordinator::Impl {
   fs::path root;
   MaintenancePlan plan;

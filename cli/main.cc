@@ -464,7 +464,7 @@ int Run(const std::vector<std::string>& input)
     if (args.values.contains("--output") && args.operation!="shortcut")
       throw std::runtime_error("--output applies only to shortcut");
     if (args.values.contains("--game") && !installation && args.operation!="create" && args.operation!="edit"
-        && args.operation!="launch" && args.operation!="launcher-launch" && args.operation!="shortcut" && args.operation!="register-installation")
+        && args.operation!="launch" && args.operation!="launcher-launch" && args.operation!="launcher-state" && args.operation!="shortcut" && args.operation!="register-installation")
       throw std::runtime_error("--game is not accepted for this command");
     if (args.values.contains("--expected-revision") && args.operation!="rename" && args.operation!="edit" && args.operation!="label"
         && args.operation!="archive" && args.operation!="restore" && args.operation!="delete")

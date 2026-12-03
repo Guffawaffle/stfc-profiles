@@ -9,6 +9,7 @@
 #include "stfc_profiles/maintenance.h"
 #include "prefs_crypto.h"
 #include "catalog_error.h"
+#include "process_activity.h"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -33,6 +34,7 @@
 #include <spawn.h>
 #include <signal.h>
 #include <sys/file.h>
+#include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/proc.h>
 #include <unistd.h>
@@ -164,12 +166,12 @@ void CheckSharedLockHandle(const fs::path& requested, HANDLE handle)
     Fail("root_redirected", "Windows redirected the shared Profiles lifecycle lock into private app storage. Open Profiles from a desktop shortcut or an ordinary terminal.");
 }
 #endif
-fs::path CatalogRoot(const fs::path& requested)
+fs::path CatalogRoot(const fs::path& requested, bool initialize = true)
 {
   if (requested.native().find(fs::path::value_type{}) != requested.native().npos)
     Fail("invalid_root", "The catalog root cannot contain an embedded NUL character.");
   if (!requested.is_absolute()) Fail("invalid_root", "The catalog root must be an absolute path.");
-  fs::create_directories(requested);
+  if (initialize) fs::create_directories(requested);
   Plain(requested, true);
   const auto root = fs::canonical(requested);
 #if _WIN32
@@ -181,7 +183,7 @@ fs::path CatalogRoot(const fs::path& requested)
     CheckSharedRoot(root);
 #endif
   for (const auto* name : {"profiles", "archives", "installations", ".locks", "sessions"}) {
-    fs::create_directories(root / name);
+    if (initialize) fs::create_directories(root / name);
     Plain(root / name, true);
   }
   return root;
@@ -784,7 +786,33 @@ Json Sessions(const fs::path& root)
   }
   return {{"apiVersion", 1}, {"ok", true}, {"sessions", sessions}, {"issues", issues}};
 }
+bool AdmittedNamedProcess(std::string_view id, const Json& identity, const Json& sessions)
+{
+  return std::any_of(sessions.at("sessions").begin(), sessions.at("sessions").end(), [&](const Json& session) {
+    return session.value("id", std::string{}) == id && session.value("phase", std::string{}) == "ready"
+        && Same(identity, session);
+  });
+}
 #if _WIN32
+std::string OrdinaryActivity(const fs::path& root, const fs::path& game, const Json& sessions)
+{
+  try {
+    bool unavailable = false;
+    for (const auto& row : ObserveInstallationSessions(root, game)) {
+      if (row.phase != "running") {
+        unavailable = true;
+        continue;
+      }
+      if (row.profile_id.empty()) return "running";
+      const Json identity{{"processId", row.process_id}, {"started", std::to_string(row.started)},
+                          {"executable", Utf8(row.executable)}};
+      if (!AdmittedNamedProcess(row.profile_id, identity, sessions)) unavailable = true;
+    }
+    return unavailable ? "unavailable" : "stopped";
+  } catch (const std::exception&) {
+    return "unavailable";
+  }
+}
 std::wstring Quote(std::wstring_view argument)
 {
   std::wstring output = L"\""; std::size_t slashes = 0;
@@ -795,6 +823,64 @@ std::wstring Quote(std::wstring_view argument)
     slashes = 0; output += ch;
   }
   output.append(slashes * 2, L'\\'); output += L'\"'; return output;
+}
+#else
+std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& sessions)
+{
+  try {
+    const auto expected = fs::canonical(game / "Star Trek Fleet Command");
+    const int needed = proc_listpids(PROC_UID_ONLY, static_cast<uint32_t>(getuid()), nullptr, 0);
+    if (needed <= 0 || needed > 1024 * 1024)
+      Fail("process_unobservable", "The game process list could not be inspected.");
+    std::vector<pid_t> pids(static_cast<std::size_t>(needed) / sizeof(pid_t) + 128);
+    const auto capacity = static_cast<int>(pids.size() * sizeof(pid_t));
+    const int bytes = proc_listpids(PROC_UID_ONLY, static_cast<uint32_t>(getuid()), pids.data(), capacity);
+    if (bytes <= 0 || bytes >= capacity || bytes % sizeof(pid_t))
+      Fail("process_unobservable", "The game process list is incomplete.");
+    bool unavailable = false;
+    for (std::size_t i = 0; i < static_cast<std::size_t>(bytes) / sizeof(pid_t); ++i) {
+      const auto pid = pids[i];
+      if (pid <= 0) continue;
+      char name[1024]{};
+      if (proc_name(pid, name, sizeof(name)) <= 0) {
+        if (kill(pid, 0) == 0 || errno != ESRCH) unavailable = true;
+        continue;
+      }
+      if (std::string_view(name) != expected.filename().string()) continue;
+      const auto before = Process(static_cast<std::uint32_t>(pid), "ordinary.before-arguments");
+      if (before.is_null()) continue;
+      const auto image = Path(before.at("executable").get<std::string>());
+      std::error_code error;
+      if (!fs::equivalent(image.parent_path(), expected.parent_path(), error)) {
+        if (error) unavailable = true;
+        continue;
+      }
+      if (image.filename() != expected.filename()) continue;
+      int mib[] = {CTL_KERN, KERN_PROCARGS2, pid};
+      std::size_t size = 0;
+      // Apple's KERN_PROCARGS2 exports argc followed by executable/argv strings.
+      // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c
+      if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size < sizeof(int) || size > 1024 * 1024)
+        Fail("process_unobservable", "The game launch arguments could not be inspected.");
+      std::vector<char> buffer(size);
+      if (sysctl(mib, 3, buffer.data(), &size, nullptr, 0) != 0 || size > buffer.size())
+        Fail("process_unobservable", "The game launch arguments changed during inspection.");
+      const auto arguments = detail::MacActivityArguments(std::string_view(buffer.data(), size),
+                                                          before.at("executable").get_ref<const std::string&>());
+      const auto id = detail::ActivityProfile(arguments);
+      const auto after = Process(static_cast<std::uint32_t>(pid), "ordinary.after-arguments");
+      if (after.is_null()) continue;
+      if (!Same(before, after)) {
+        unavailable = true;
+        continue;
+      }
+      if (id.empty()) return "running";
+      if (!AdmittedNamedProcess(id, after, sessions)) unavailable = true;
+    }
+    return unavailable ? "unavailable" : "stopped";
+  } catch (const std::exception&) {
+    return "unavailable";
+  }
 }
 #endif
 void InstallationReady(const fs::path& root, const fs::path& game)
@@ -825,6 +911,13 @@ Json LaunchOrdinary(const fs::path& root, const Json& request)
   const auto authorization = request.value("maintenanceAuthorization", std::string{});
   InstallationLease installation(root, game, false, false, authorization);
   InstallationReady(root, game);
+  if (request.value("operation", std::string{}) == "launcher-launch") {
+    const auto ordinary_activity = OrdinaryActivity(root, game, Sessions(root));
+    if (ordinary_activity == "running")
+      Fail("already_running", "The ordinary game is already running for this installation.");
+    if (ordinary_activity != "stopped")
+      Fail("process_unobservable", "Ordinary game activity could not be verified. Inspect running sessions before launching.");
+  }
   const auto executable = fs::canonical(game / "prime.exe");
   Plain(executable, false);
   std::wstring command = Quote(executable.native());
@@ -1044,7 +1137,7 @@ InstallationLease::InstallationLease(const fs::path& requested, const fs::path& 
                                      std::string_view maintenance_authorization)
   : impl_(std::make_unique<Impl>())
 {
-  impl_->root = CatalogRoot(requested);
+  impl_->root = CatalogRoot(requested, !observation_only);
   if (exclusive && observation_only)
     Fail("invalid_operation","Observation-only installation access cannot authorize a mutation.");
   if (!game.is_absolute()) Fail("invalid_installation", "The game installation must be an absolute directory.");
@@ -1392,9 +1485,13 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
       const auto sessions = Sessions(root);
       state["sessions"] = sessions.at("sessions");
       for (const auto& issue : sessions.at("issues")) state["issues"].push_back(issue);
+      std::string ordinary_activity = "ordinary";
+      if (request.contains("gameDirectory"))
+        ordinary_activity = OrdinaryActivity(root, Path(request.at("gameDirectory").get<std::string>()), sessions);
+      state["ordinaryActivity"] = ordinary_activity;
       for (auto& profile : state["profiles"]) {
         // Ordinary sessions have no isolated writer receipt. Never report their absence as stopped.
-        std::string activity = profile.at("kind") == "windows-user" ? "ordinary" : "stopped";
+        std::string activity = profile.at("kind") == "windows-user" ? ordinary_activity : "stopped";
         for (const auto& session : sessions.at("sessions"))
           if (session.at("id") == profile.at("id")) activity = "running";
         for (const auto& issue : state.at("issues"))
