@@ -1344,6 +1344,21 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
     if (operation == "launcher-state") {
       if (api_version != 2) Fail("api_version", "Launcher operations require catalog API version 2.");
       auto state = Discover(root, archived, api_version);
+      if (request.value("ensureDefault", false)) {
+        if (archived) Fail("invalid_request", "Ensure the existing setup only in the active launcher view.");
+        const bool has_default = std::any_of(state.at("profiles").begin(), state.at("profiles").end(),
+            [](const Json& profile) { return profile.at("kind") == "windows-user"; });
+        if (!has_default) {
+          try {
+            (void)DefaultEntry(root, true);
+            state = Discover(root, archived, api_version);
+          } catch (const std::exception& error) {
+            // Default admission stays strict. An unrelated malformed entry must
+            // not hide healthy named profiles or cause a second Default identity.
+            state["issues"].push_back({{"code", "default_unavailable"}, {"message", error.what()}});
+          }
+        }
+      }
       const auto sessions = Sessions(root);
       state["sessions"] = sessions.at("sessions");
       for (const auto& issue : sessions.at("issues")) state["issues"].push_back(issue);

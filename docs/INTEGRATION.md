@@ -38,6 +38,10 @@ API 2 `launcher-state` returns the catalog projection, sessions and per-profile
 `unavailable`, or `ordinary`. Ordinary sessions have no isolation receipt, so
 their absence never proves the game stopped. Issues remain visible. Snapshots
 are advisory; launching always revalidates the requested immutable ID.
+The Windows view explicitly requests `ensureDefault: true` for metadata-only
+creation when Default is absent. If the catalog cannot safely admit that
+identity, the response keeps the healthy profiles and a `default_unavailable`
+issue. It never guesses a new Default identity past damaged metadata.
 
 `launcher-launch` requires an explicit `id` and `gameDirectory` or
 `installationId`. It dispatches by catalog kind through the existing ordinary

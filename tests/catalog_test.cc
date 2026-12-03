@@ -107,6 +107,28 @@ void LauncherStateAndSelection()
   const auto unknown = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}});
   Check(unknown.at("profiles")[0].at("activity") == "unavailable" && !unknown.at("issues").empty(),
       "unobservable session was presented as stopped");
+  const auto broken_id = std::string(32, 'e');
+  fs::create_directory(f.root / "profiles" / broken_id);
+  std::ofstream(f.root / "profiles" / broken_id / "metadata.json") << "broken active metadata";
+  auto damaged = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}, {"ensureDefault", true}});
+  Check(damaged.value("ok", false) && damaged.at("profiles").size() == 1
+      && damaged.at("profiles")[0].at("id") == first.at("id") && damaged.at("issues").size() >= 2,
+      "default admission hid healthy profiles beside malformed active metadata");
+  fs::rename(f.root / "profiles" / broken_id, f.root / "archives" / broken_id);
+  damaged = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}, {"ensureDefault", true}});
+  Check(damaged.value("ok", false) && damaged.at("profiles").size() == 1 && !damaged.at("issues").empty(),
+      "default admission hid healthy profiles beside malformed archived metadata");
+#if _WIN32
+  Fixture existing;
+  const auto ordinary = existing.Call({{"apiVersion", 2}, {"operation", "ensure-default"}});
+  Check(ordinary.value("ok", false), "existing Default fixture failed");
+  fs::create_directory(existing.root / "archives" / broken_id);
+  std::ofstream(existing.root / "archives" / broken_id / "metadata.json") << "broken archive metadata";
+  const auto retained = existing.Call({{"apiVersion", 2}, {"operation", "launcher-state"}, {"ensureDefault", true}});
+  Check(retained.value("ok", false) && retained.at("profiles").size() == 1
+      && retained.at("profiles")[0].at("id") == ordinary.at("profile").at("id"),
+      "a malformed archive hid the existing Default identity");
+#endif
 }
 void CatalogLocationIsReadOnly()
 {

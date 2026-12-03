@@ -44,7 +44,7 @@ struct Window {
   std::filesystem::path game;
   std::function<std::unique_ptr<LauncherAdmission>()> admit;
   Json entries = Json::array(), reply;
-  std::string error, selection;
+  std::string error, selection, completed_selection;
   std::thread worker;
   bool busy = false;
 };
@@ -90,7 +90,7 @@ void Populate(HWND window, Window& state) {
 void Begin(HWND window, Window& state, Json request) {
   if (state.busy) return;
   if (state.worker.joinable()) state.worker.join();
-  state.busy = true; state.error.clear();
+  state.busy = true; state.error.clear(); state.completed_selection.clear();
   Enable(window, false);
   Text(window, request.at("operation") == "launcher-launch" ? L"Starting game and checking the selected profile…" : L"Loading profiles…");
   try {
@@ -102,18 +102,15 @@ void Begin(HWND window, Window& state, Json request) {
         const auto launched = Call(request);
         if (launched.at("profile").at("id") != request.at("id") || launched.at("processId").get<std::uint64_t>() == 0)
           throw std::runtime_error("The game did not confirm the selected profile and process.");
-        state.selection = launched.at("profile").at("id").get<std::string>();
+        state.completed_selection = launched.at("profile").at("id").get<std::string>();
         // The shared launch owner reports readiness for this exact ID and process.
         const auto readiness = launched.at("readiness").get<std::string>();
         if (readiness != "ready" && readiness != "ordinary") throw std::runtime_error("The game did not confirm launch readiness.");
-      } else if (request.at("operation") == "launcher-state") {
-        // This creates metadata only, never copies account preferences or selects a profile.
-        Call({{"operation", "ensure-default"}});
-      } else {
+      } else if (request.at("operation") != "launcher-state") {
         const auto result = Call(request);
-        if (result.contains("profile")) state.selection = result.at("profile").at("id").get<std::string>();
+        if (result.contains("profile")) state.completed_selection = result.at("profile").at("id").get<std::string>();
       }
-      state.reply = Call({{"operation", "launcher-state"}});
+      state.reply = Call({{"operation", "launcher-state"}, {"ensureDefault", true}});
     } catch (const std::exception& error) { state.error = error.what(); }
     catch (...) { state.error = "The profile operation could not finish. Check sessions before retrying a launch."; }
     PostMessageW(window, completed, 0, 0);
@@ -129,6 +126,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
   try {
     if (state && message == completed) {
       state->worker.join(); state->busy = false; Enable(window, true);
+      if (!state->completed_selection.empty()) state->selection = std::move(state->completed_selection);
       if (state->error.empty()) Populate(window, *state);
       else {
         EnableWindow(GetDlgItem(window, play), FALSE);
