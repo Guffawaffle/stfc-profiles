@@ -1,0 +1,622 @@
+// Exercise the production picker with a disposable catalog sink. No real
+// catalog, game process, preferences, or installation contents are accessed.
+#include "stfc_profiles/windows_launcher.h"
+#include "stfc_profiles/catalog.h"
+#include "../adapters/windows_launcher/layout.h"
+#include <Windows.h>
+#include <gdiplus.h>
+#include <nlohmann/json.hpp>
+#include <atomic>
+#include <future>
+#include <iostream>
+#include <initializer_list>
+#include <map>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace {
+using Json = nlohmann::json;
+using namespace std::chrono_literals;
+constexpr char ordinary_id[] = "11111111111111111111111111111111";
+constexpr char stopped_id[] = "22222222222222222222222222222222";
+constexpr char running_id[] = "33333333333333333333333333333333";
+std::atomic<DWORD> ui_thread = 0;
+std::atomic_int requests = 0, admissions = 0, launches = 0, reply_mode = 0;
+std::atomic_bool inspecting = false, allow_inspection = false, launched = false;
+std::atomic_bool pause_refresh = false, refresh_waiting = false, allow_refresh = false;
+void Require(bool value, const char* message) {
+  if (!value)
+    throw std::runtime_error(message);
+}
+template <class Predicate> void Wait(Predicate&& predicate, const char* message = "picker fixture timed out") {
+  for (int attempt = 0; attempt != 400; ++attempt) {
+    if (predicate())
+      return;
+    std::this_thread::sleep_for(20ms);
+  }
+  throw std::runtime_error(message);
+}
+std::string LongName() {
+  std::string name;
+  for (int i = 0; i != 40; ++i)
+    name += "\xe6\x98\x9f";
+  return name;
+}
+std::string LongError() {
+  std::string error = "Long picker diagnostic: ";
+  for (int i = 0; i != 36; ++i)
+    error += "Keep the profile data and retry loading. Unicode \xe6\x98\x9f stays readable. ";
+  return error;
+}
+std::wstring Text(HWND control) {
+  std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(control)) + 1, L'\0');
+  text.resize(GetWindowTextW(control, text.data(), static_cast<int>(text.size())));
+  return text;
+}
+void Capture(HWND window, const wchar_t* variable = L"STFC_UI_FIXTURE_CAPTURE") {
+  wchar_t path[32768]{};
+  const auto length = GetEnvironmentVariableW(variable, path, 32768);
+  if (!length)
+    return;
+  Require(length < 32768, "fixture capture path is too long");
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() {
+      if (previous)
+        SetThreadDpiAwarenessContext(previous);
+    }
+  } dpi;
+  Gdiplus::GdiplusStartupInput input;
+  ULONG_PTR token = 0;
+  Require(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok, "fixture capture could not initialize");
+  struct Shutdown {
+    ULONG_PTR token;
+    ~Shutdown() { Gdiplus::GdiplusShutdown(token); }
+  } shutdown{token};
+  struct Surface {
+    HWND window;
+    HDC screen = nullptr, memory = nullptr;
+    HBITMAP bitmap = nullptr;
+    HGDIOBJ previous = nullptr;
+    ~Surface() {
+      if (memory && previous)
+        SelectObject(memory, previous);
+      if (bitmap)
+        DeleteObject(bitmap);
+      if (memory)
+        DeleteDC(memory);
+      if (screen)
+        ReleaseDC(window, screen);
+    }
+  } surface{window};
+  RECT rect{};
+  Require(GetWindowRect(window, &rect), "fixture capture bounds unavailable");
+  surface.screen = GetDC(window);
+  surface.memory = CreateCompatibleDC(surface.screen);
+  surface.bitmap = CreateCompatibleBitmap(surface.screen, rect.right - rect.left, rect.bottom - rect.top);
+  Require(surface.screen && surface.memory && surface.bitmap, "fixture capture allocation failed");
+  surface.previous = SelectObject(surface.memory, surface.bitmap);
+  Require(PrintWindow(window, surface.memory, 0), "fixture capture could not render the window");
+  SelectObject(surface.memory, surface.previous);
+  surface.previous = nullptr;
+  UINT count = 0, bytes = 0;
+  Gdiplus::GetImageEncodersSize(&count, &bytes);
+  std::vector<BYTE> codecs(bytes);
+  Require(bytes && Gdiplus::GetImageEncoders(count, bytes, reinterpret_cast<Gdiplus::ImageCodecInfo*>(codecs.data())) ==
+                       Gdiplus::Ok,
+          "fixture capture encoder unavailable");
+  for (UINT index = 0; index != count; ++index) {
+    const auto& codec = reinterpret_cast<Gdiplus::ImageCodecInfo*>(codecs.data())[index];
+    if (std::wstring_view(codec.MimeType) != L"image/png")
+      continue;
+    Gdiplus::Bitmap image(surface.bitmap, nullptr);
+    Require(image.Save(path, &codec.Clsid, nullptr) == Gdiplus::Ok, "fixture capture could not save PNG");
+    return;
+  }
+  throw std::runtime_error("fixture PNG encoder unavailable");
+}
+void ScrollableDiagnostic(HWND control) {
+  Require(SendMessageW(control, EM_GETLINECOUNT, 0, 0) > 3, "long diagnostic did not expose multiple lines");
+  SendMessageW(control, EM_LINESCROLL, 0, -32767);
+  Require(SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) == 0, "diagnostic could not return to its first line");
+  SendMessageW(control, EM_SCROLL, SB_PAGEDOWN, 0);
+  Require(SendMessageW(control, EM_GETFIRSTVISIBLELINE, 0, 0) > 0,
+          "native scrolling could not read the long diagnostic");
+}
+HWND Focused() {
+  GUITHREADINFO info{sizeof(info)};
+  Require(GetGUIThreadInfo(ui_thread.load(), &info), "fixture focus state unavailable");
+  return info.hwndFocus;
+}
+void Focus(HWND control) {
+  const auto caller = GetCurrentThreadId(), target = ui_thread.load();
+  Require(AttachThreadInput(caller, target, TRUE), "fixture could not attach its own UI input queue");
+  SetFocus(control);
+  const auto focused = GetFocus();
+  AttachThreadInput(caller, target, FALSE);
+  Require(focused == control, "fixture could not focus its own control");
+}
+void TabTo(HWND window, HWND target) {
+  for (int attempt = 0; attempt != 12; ++attempt) {
+    const auto current = Focused();
+    if (current == target)
+      return;
+    Require(current != nullptr, "fixture lost keyboard focus");
+    const auto failure =
+        "native Tab navigation did not change focus from control " + std::to_string(GetDlgCtrlID(current));
+    PostMessageW(current, WM_KEYDOWN, VK_TAB, 0);
+    Wait([&] { return Focused() != current; }, failure.c_str());
+  }
+  Require(Focused() == target, "native Tab navigation did not reach the primary action");
+}
+struct Geometry {
+  RECT outer{}, client{};
+  std::map<HWND, RECT> controls;
+};
+bool Equal(const RECT& a, const RECT& b) {
+  return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+Geometry Bounds(HWND window) {
+  Geometry geometry;
+  Require(GetWindowRect(window, &geometry.outer) && GetClientRect(window, &geometry.client),
+          "picker bounds were unavailable");
+  EnumChildWindows(
+      window,
+      [](HWND child, LPARAM value) -> BOOL {
+        auto& geometry = *reinterpret_cast<Geometry*>(value);
+        RECT rect{};
+        if (!GetWindowRect(child, &rect))
+          return FALSE;
+        geometry.controls.emplace(child, rect);
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&geometry));
+  return geometry;
+}
+void Unshifted(HWND window, const Geometry& expected) {
+  const auto actual = Bounds(window);
+  Require(Equal(expected.outer, actual.outer) && Equal(expected.client, actual.client),
+          "picker state changed the window size or position");
+  Require(expected.controls.size() == actual.controls.size(), "picker state inserted or removed a layout control");
+  for (const int id : {103, 104, 105, 106})
+    Require((GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+            "picker button style changed during native dialog navigation or a state transition");
+  for (const auto& [control, rect] : expected.controls) {
+    const auto found = actual.controls.find(control);
+    if (found == actual.controls.end() || !Equal(rect, found->second)) {
+      wchar_t kind[80]{};
+      GetClassNameW(control, kind, 80);
+      std::wcerr << L"Moved picker control " << GetDlgCtrlID(control) << L" (" << kind << L"): " << rect.left << L","
+                 << rect.top << L"," << rect.right << L"," << rect.bottom;
+      if (found != actual.controls.end())
+        std::wcerr << L" -> " << found->second.left << L"," << found->second.top << L"," << found->second.right << L","
+                   << found->second.bottom;
+      std::wcerr << L'\n';
+      throw std::runtime_error("picker state moved or resized a control");
+    }
+  }
+}
+void FitsCurrentWorkArea(HWND window, std::initializer_list<int> controls) {
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() {
+      if (previous)
+        SetThreadDpiAwarenessContext(previous);
+    }
+  } dpi_scope;
+  MONITORINFO monitor{sizeof(monitor)};
+  RECT outer{}, client{};
+  Require(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
+              GetWindowRect(window, &outer) && GetClientRect(window, &client),
+          "native work-area bounds unavailable");
+  Require(outer.left >= monitor.rcWork.left && outer.top >= monitor.rcWork.top && outer.right <= monitor.rcWork.right &&
+              outer.bottom <= monitor.rcWork.bottom,
+          "fitted native window extends outside the current work area");
+  MapWindowPoints(window, nullptr, reinterpret_cast<POINT*>(&client), 2);
+  for (const auto id : controls) {
+    RECT control{};
+    Require(GetWindowRect(GetDlgItem(window, id), &control), "native footer/status control unavailable");
+    Require(control.left >= client.left && control.top >= client.top && control.right <= client.right &&
+                control.bottom <= client.bottom,
+            "fitted native window clips a footer/status/control rectangle");
+  }
+}
+void CopyableInstallationFooter(HWND window) {
+  const auto path = GetDlgItem(window, 112), primary = GetDlgItem(window, 103);
+  wchar_t kind[32]{};
+  GetClassNameW(path, kind, 32);
+  const auto style = GetWindowLongPtrW(path, GWL_STYLE);
+  Require(std::wstring_view(kind) == L"Edit" && (style & ES_READONLY) && (style & ES_AUTOHSCROLL) &&
+              (style & WS_TABSTOP) && Text(path) == L"C:/fixture/game",
+          "picker installation footer is not a copyable read-only native text field");
+  Require(GetNextDlgTabItem(window, primary, FALSE) == path,
+          "picker installation footer does not follow the primary action in Tab order");
+  Focus(primary);
+  TabTo(window, path);
+  SendMessageW(path, EM_SETSEL, 0, -1);
+  DWORD start = 0, end = 0;
+  SendMessageW(path, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+  Require(start == 0 && end == Text(path).size(), "picker installation path cannot be selected for copying");
+  SendMessageW(path, EM_SETSEL, 0, 0);
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() {
+      if (previous)
+        SetThreadDpiAwarenessContext(previous);
+    }
+  } dpi_scope;
+  const auto dpi = GetDpiForWindow(window);
+  RECT client{}, footer{};
+  GetClientRect(window, &client);
+  GetWindowRect(path, &footer);
+  MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&footer), 2);
+  Require(footer.left == MulDiv(24, dpi, 96) && footer.top == client.bottom - MulDiv(24, dpi, 96) &&
+              footer.right == client.right - MulDiv(24, dpi, 96) && footer.bottom == client.bottom - MulDiv(8, dpi, 96),
+          "picker installation path is not in the shared bottom footer slot");
+  for (const int id : {103, 106}) {
+    RECT action{};
+    GetWindowRect(GetDlgItem(window, id), &action);
+    MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&action), 2);
+    Require(action.bottom <= footer.top, "picker action overlaps the installation footer");
+  }
+}
+void PresentationEventsStayFixed(HWND window, const Geometry& expected) {
+  SendMessageW(window, WM_SETTINGCHANGE, 0, reinterpret_cast<LPARAM>(L"ImmersiveColorSet"));
+  Unshifted(window, expected);
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() {
+      if (previous)
+        SetThreadDpiAwarenessContext(previous);
+    }
+  };
+  {
+    DpiScope dpi_scope;
+    RECT suggested{};
+    Require(GetWindowRect(window, &suggested), "current-DPI bounds unavailable");
+    const auto dpi = GetDpiForWindow(window);
+    Require(dpi != 0, "current window DPI unavailable");
+    SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
+  }
+  Unshifted(window, expected);
+  WINDOWPOS unchanged{window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE};
+  SendMessageW(window, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&unchanged));
+  Unshifted(window, expected);
+}
+void RejectedDpiKeepsPresentation(HWND window, const Geometry& expected) {
+  std::map<HWND, HFONT> fonts;
+  for (const auto& [control, rect] : expected.controls) {
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+    if (font)
+      fonts.emplace(control, font);
+  }
+  Require(!fonts.empty(), "picker fixture did not expose native fonts");
+  {
+    struct DpiScope {
+      DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      ~DpiScope() {
+        if (previous)
+          SetThreadDpiAwarenessContext(previous);
+      }
+    } dpi_scope;
+    RECT suggested{};
+    Require(GetWindowRect(window, &suggested), "rejected-DPI bounds unavailable");
+    SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(60000, 60000), reinterpret_cast<LPARAM>(&suggested));
+  }
+  Unshifted(window, expected);
+  for (const auto& [control, font] : fonts) {
+    LOGFONTW description{};
+    Require(reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) == font &&
+                GetObjectW(font, sizeof(description), &description) == sizeof(description),
+            "rejected picker DPI transition replaced or invalidated a live control font");
+  }
+  Require(Text(GetDlgItem(window, 107)).find(L"display scale") != std::wstring::npos,
+          "rejected picker DPI transition did not explain the unsupported display scale");
+}
+void SameDpiMonitorMoves(HWND window, const Geometry& expected) {
+  {
+    struct DpiScope {
+      DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      ~DpiScope() {
+        if (previous)
+          SetThreadDpiAwarenessContext(previous);
+      }
+    } dpi_scope;
+    std::vector<HMONITOR> monitors;
+    Require(EnumDisplayMonitors(
+                nullptr, nullptr,
+                [](HMONITOR monitor, HDC, LPRECT, LPARAM value) -> BOOL {
+                  reinterpret_cast<std::vector<HMONITOR>*>(value)->push_back(monitor);
+                  return TRUE;
+                },
+                reinterpret_cast<LPARAM>(&monitors)),
+            "fixture monitor inventory unavailable");
+    const auto initial_monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    const auto dpi = GetDpiForWindow(window);
+    RECT original{};
+    Require(GetWindowRect(window, &original), "fixture restore bounds unavailable");
+    int checked = 0;
+    for (const auto monitor : monitors) {
+      if (monitor == initial_monitor)
+        continue;
+      MONITORINFO info{sizeof(info)};
+      Require(GetMonitorInfoW(monitor, &info), "fixture target work area unavailable");
+      const auto probe = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, info.rcWork.left + 4, info.rcWork.top + 4, 1, 1,
+                                         nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+      Require(probe != nullptr, "fixture monitor DPI probe could not be created");
+      const auto target_dpi = GetDpiForWindow(probe);
+      DestroyWindow(probe);
+      if (target_dpi != dpi)
+        continue;
+      Require(SetWindowPos(window, nullptr, info.rcWork.left + 8, info.rcWork.top + 8, 0, 0,
+                           SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE),
+              "fixture monitor move failed");
+      Require(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == monitor,
+              "fixture did not reach the intended same-DPI monitor");
+      FitsCurrentWorkArea(window, {101, 102, 103, 104, 105, 106, 107, 110, 112});
+      const auto moved = Bounds(window);
+      WINDOWPOS unchanged{window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE};
+      SendMessageW(window, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&unchanged));
+      Unshifted(window, moved);
+      ++checked;
+    }
+    Require(SetWindowPos(window, nullptr, original.left, original.top, original.right - original.left,
+                         original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE),
+            "fixture monitor restore failed");
+    std::cout << "Picker same-DPI monitor moves checked: " << checked << '\n';
+  }
+  Unshifted(window, expected);
+}
+HWND FixtureWindow() {
+  for (auto window = GetTopWindow(nullptr); window; window = GetNextWindow(window, GW_HWNDNEXT)) {
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    wchar_t name[80]{};
+    GetClassNameW(window, name, 80);
+    if (process == GetCurrentProcessId() && std::wstring_view(name) == L"STFCProfilesLauncherV1")
+      return window;
+  }
+  return nullptr;
+}
+void Select(HWND window, int index) {
+  const auto combo = GetDlgItem(window, 101);
+  Require(SendMessageW(combo, CB_SETCURSEL, index, 0) != CB_ERR, "fixture profile row was not selectable");
+  SendMessageW(window, WM_COMMAND, MAKEWPARAM(101, CBN_SELCHANGE), reinterpret_cast<LPARAM>(combo));
+}
+Json Entry(const char* id, std::string name, const char* kind, const char* activity) {
+  return {{"id", id}, {"name", std::move(name)}, {"kind", kind}, {"activity", activity}, {"revision", "fixture"}};
+}
+struct Admission final : stfc::profiles::LauncherAdmission {};
+void PickerFooterContract(const stfc::profiles::windows_ui::PickerLayout& layout) {
+  const auto path = layout.installation;
+  Require(path.x == 24 && path.y == layout.height - 24 && path.width == layout.width - 48 && path.height == 16,
+          "picker layout does not use the shared bottom installation slot");
+  Require(path.y >= layout.footer && layout.primary.y + layout.primary.height <= path.y &&
+              layout.refresh.y + layout.refresh.height <= path.y,
+          "picker actions or header path invade the installation footer");
+  const auto bounded = [&](stfc::profiles::windows_ui::Box box) {
+    Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 && box.x + box.width <= layout.width &&
+                box.y + box.height <= layout.height,
+            "picker boundary layout clips a control");
+  };
+  for (const auto box :
+       {layout.profile_label, layout.name_label, layout.name, layout.create, layout.rename, layout.status_label,
+        layout.status, layout.progress, layout.refresh, layout.primary, path, layout.name_field})
+    bounded(box);
+  for (const auto box : layout.cards)
+    bounded(box);
+  auto closed_combo = layout.combo;
+  closed_combo.height = 36;
+  bounded(closed_combo);
+  if (layout.dense)
+    Require(layout.name_label.x + layout.name_label.width <= layout.name_field.x,
+            "dense picker name label overlaps its adjacent field");
+}
+void PickerWorkAreaMatrix() {
+  using namespace stfc::profiles::windows_ui;
+  constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  for (const auto work : {SIZE{1366, 768}, SIZE{1920, 1080}}) {
+    for (const auto percent : {125, 150, 175, 200}) {
+      const auto dpi = static_cast<UINT>(96 * percent / 100);
+      RECT frame{};
+      Require(AdjustWindowRectExForDpi(&frame, style, FALSE, WS_EX_APPWINDOW, dpi),
+              "virtual picker frame metrics unavailable");
+      const auto frame_width = frame.right - frame.left, frame_height = frame.bottom - frame.top;
+      const auto work_height = work.cy - MulDiv(48, dpi, 96);
+      const auto available =
+          AvailableForWorkArea({20, 30, 20 + work.cx, 30 + work_height}, dpi, frame_width, frame_height);
+      const PickerLayout layout(available);
+      PickerFooterContract(layout);
+      Require(layout.width <= available.width && layout.height <= available.height,
+              "chosen picker client exceeds the available work area");
+      const auto client_width = std::min(MulDiv(layout.width, dpi, 96), static_cast<int>(work.cx - frame_width));
+      const auto client_height = std::min(MulDiv(layout.height, dpi, 96), static_cast<int>(work_height - frame_height));
+      const auto visible = [&](Box box) {
+        Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0,
+                "picker fitted layout produced a missing or inverted control");
+        Require(MulDiv(box.x, dpi, 96) + MulDiv(box.width, dpi, 96) <= client_width &&
+                    MulDiv(box.y, dpi, 96) + MulDiv(box.height, dpi, 96) <= client_height,
+                "picker fitted layout clips a control at the selected scale");
+      };
+      for (const auto box :
+           {layout.profile_label, layout.name_label, layout.name, layout.create, layout.rename, layout.status_label,
+            layout.status, layout.progress, layout.refresh, layout.primary, layout.installation, layout.name_field})
+        visible(box);
+      for (const auto box : layout.cards)
+        visible(box);
+      // The combo's requested height includes its transient drop-down; only its
+      // fixed closed selection surface belongs to the permanent form geometry.
+      auto closed_combo = layout.combo;
+      closed_combo.height = 36;
+      visible(closed_combo);
+      Require(layout.refresh.x + layout.refresh.width <= layout.primary.x, "picker fitted footer actions overlap");
+      Require(layout.status.y + layout.status.height <= layout.progress.y &&
+                  layout.progress.y + layout.progress.height <= layout.footer && layout.primary.y >= layout.footer &&
+                  layout.refresh.y >= layout.footer,
+              "picker fitted status and footer regions overlap");
+    }
+  }
+  PickerFooterContract(PickerLayout(ClientSize{440, 288}));
+  bool refused = false;
+  try {
+    (void)PickerLayout(ClientSize{439, 288});
+  } catch (const std::exception&) {
+    refused = true;
+  }
+  Require(refused, "unusable picker width produced a clipped window instead of a refusal");
+  std::cout << "Picker work-area matrix passed: 1366x768/1920x1080 at125/150/175/200 percent\n";
+}
+} // namespace
+
+namespace stfc::profiles {
+std::string ExecuteCatalogRequest(std::string_view request) {
+  Require(GetCurrentThreadId() != ui_thread.load(), "catalog work ran on the UI thread");
+  const auto parsed = Json::parse(request);
+  Require(parsed.at("apiVersion") == 2, "picker changed catalog protocol");
+  const auto operation = parsed.at("operation").get<std::string>();
+  ++requests;
+  if (operation == "launcher-launch") {
+    Require(parsed.at("id") == stopped_id && parsed.at("gameDirectory") == "C:/fixture/game",
+            "picker did not retain the explicit selected profile and installation");
+    ++launches;
+    launched = true;
+    return Json{{"ok", true}, {"profile", {{"id", stopped_id}}}, {"processId", 2026}, {"readiness", "ready"}}.dump();
+  }
+  Require(operation == "launcher-state", "fixture received an unexpected mutation");
+  if (!inspecting.exchange(true))
+    Wait([] { return allow_inspection.load(); });
+  if (pause_refresh.exchange(false)) {
+    refresh_waiting = true;
+    Wait([] { return allow_refresh.load(); });
+  }
+  if (reply_mode == 1)
+    return Json{{"ok", false}, {"error", {{"message", LongError()}}}}.dump();
+  Json profiles = Json::array();
+  if (reply_mode != 2) {
+    profiles.push_back(Entry(ordinary_id, "Default", "windows-user", "ordinary"));
+    profiles.push_back(Entry(stopped_id, LongName(), "isolated", launched ? "running" : "stopped"));
+    profiles.push_back(Entry(running_id, "Already running", "isolated", "running"));
+  }
+  return Json{{"ok", true}, {"profiles", profiles}, {"issues", Json::array()}}.dump();
+}
+} // namespace stfc::profiles
+
+int main() try {
+  PickerWorkAreaMatrix();
+  ui_thread = GetCurrentThreadId();
+  auto controller = std::async(std::launch::async, [] {
+    HWND window = nullptr;
+    try {
+      Wait([&] {
+        window = FixtureWindow();
+        return window && GetDlgItem(window, 107) && inspecting.load();
+      });
+      const auto geometry = Bounds(window);
+      Require(!(GetWindowLongPtrW(window, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)),
+              "picker window can resize independently of its fixed layout");
+      const auto combo = GetDlgItem(window, 101), play = GetDlgItem(window, 103), refresh = GetDlgItem(window, 106);
+      Require(!IsWindowEnabled(play) && launches == 0 && admissions == 0, "loading admitted a launch");
+      allow_inspection = true;
+      Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
+      Unshifted(window, geometry);
+      FitsCurrentWorkArea(window, {101, 102, 103, 104, 105, 106, 107, 110, 112});
+      CopyableInstallationFooter(window);
+      Unshifted(window, geometry);
+      PresentationEventsStayFixed(window, geometry);
+      SameDpiMonitorMoves(window, geometry);
+      RejectedDpiKeepsPresentation(window, geometry);
+      const auto previous_requests = requests.load();
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait(
+          [&] {
+            return requests > previous_requests && IsWindowEnabled(refresh) &&
+                   Text(GetDlgItem(window, 107)).find(L"existing Windows login") != std::wstring::npos;
+          },
+          "picker did not recover through ordinary Refresh after a rejected DPI transition");
+      Unshifted(window, geometry);
+      Require(IsWindowEnabled(play) && SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0,
+              "ordinary launch was not the initial explicit row");
+      for (int id = 101; id != 107; ++id)
+        Require(GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & WS_TABSTOP,
+                "interactive picker control is not keyboard reachable");
+      Require(GetNextDlgTabItem(window, nullptr, FALSE) != nullptr, "picker has no native keyboard traversal");
+      Select(window, 1);
+      Require(IsWindowEnabled(play) && Text(GetDlgItem(window, 102)).size() == 40,
+              "long Unicode profile selection was lost or truncated");
+      Unshifted(window, geometry);
+      Capture(window);
+      Select(window, 2);
+      Require(!IsWindowEnabled(play), "running profile was launchable");
+      Unshifted(window, geometry);
+      Select(window, 1);
+      Require((GetWindowLongPtrW(play, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+              "primary action did not use its accessible native owner-drawn button");
+      Focus(combo);
+      TabTo(window, play);
+      Require((GetWindowLongPtrW(play, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+              "native Tab navigation converted the owner-drawn primary button style");
+      PostMessageW(play, WM_KEYDOWN, VK_RETURN, 0);
+      Wait([&] { return IsWindowEnabled(refresh) && launches == 1 && !IsWindowEnabled(play); },
+           "native Enter did not activate the selected primary action");
+      Require(admissions == 1, "launch admission did not stay explicit");
+      Unshifted(window, geometry);
+      pause_refresh = true;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([] { return refresh_waiting.load(); });
+      Require(!IsWindowEnabled(play), "refresh loading admitted a launch");
+      Unshifted(window, geometry);
+      allow_refresh = true;
+      Wait([&] { return IsWindowEnabled(refresh); });
+      Unshifted(window, geometry);
+      reply_mode = 1;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([&] {
+        return IsWindowEnabled(refresh) &&
+               Text(GetDlgItem(window, 107)).find(L"Long picker diagnostic") != std::wstring::npos;
+      });
+      Require(!IsWindowEnabled(play) && Text(GetDlgItem(window, 107)).size() > 1000,
+              "long picker failure was not retained for reading");
+      const auto status_style = GetWindowLongPtrW(GetDlgItem(window, 107), GWL_STYLE);
+      Require((status_style & ES_READONLY) && (status_style & ES_MULTILINE) && (status_style & WS_VSCROLL),
+              "long diagnostic is not in a fixed scrollable read-only multiline control");
+      ScrollableDiagnostic(GetDlgItem(window, 107));
+      Capture(window, L"STFC_UI_FIXTURE_DIAGNOSTIC_CAPTURE");
+      Unshifted(window, geometry);
+      reply_mode = 2;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 0; });
+      Require(!IsWindowEnabled(play), "empty catalog was launchable");
+      Unshifted(window, geometry);
+      reply_mode = 0;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
+      Unshifted(window, geometry);
+      Require(launches == 1 && admissions == 1, "inspection or selection launched another game");
+      PostMessageW(window, WM_CLOSE, 0, 0);
+    } catch (...) {
+      allow_inspection = true;
+      allow_refresh = true;
+      if (window && IsWindow(window)) {
+        try {
+          Wait([&] { return !IsWindow(window) || IsWindowEnabled(GetDlgItem(window, 106)); });
+        } catch (...) {
+        }
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      }
+      throw;
+    }
+  });
+  stfc::profiles::ShowWindowsLauncher(L"C:/fixture/game", [] {
+    Require(GetCurrentThreadId() != ui_thread.load(), "admission ran on the UI thread");
+    ++admissions;
+    return std::make_unique<Admission>();
+  });
+  controller.get();
+  std::cout << "Native picker geometry passed: loading, ordinary, Unicode, running, launch, refresh, long error, empty "
+               "and recovery\n";
+  return 0;
+} catch (const std::exception& error) {
+  std::cerr << error.what() << '\n';
+  return 1;
+}

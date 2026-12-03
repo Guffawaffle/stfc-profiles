@@ -83,6 +83,53 @@ struct Fixture {
                  {"permanent",std::string_view(operation)=="delete"},{"expectedRevision",Find(id,archived).at("revision")}});
   }
 };
+void LauncherStateAndSelection()
+{
+  Fixture f;
+  const auto first = f.Create("Launcher A");
+  const auto archived = f.Create("Launcher archived");
+  const auto archived_id = archived.at("id").get<std::string>();
+  Check(f.Mutate("archive", archived_id).value("ok", false), "archive fixture failed");
+  const auto state = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}});
+  Check(state.value("ok", false) && state.at("profiles").size() == 1
+      && state.at("profiles")[0].at("id") == first.at("id")
+      && state.at("profiles")[0].at("activity") == "stopped"
+      && state.at("sessions").empty(), "launcher state mixed active/archive or session state");
+  const auto archive_state = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}, {"archived", true}});
+  Check(archive_state.at("profiles")[0].at("id") == archived.at("id"), "launcher archive selection ignored");
+  const auto legacy = f.Call({{"operation", "launcher-state"}});
+  Check(!legacy.value("ok", false) && legacy.at("error").at("code") == "api_version", "launcher accepted legacy API");
+  const auto unbound = f.Call({{"apiVersion", 2}, {"operation", "launcher-launch"}, {"id", first.at("id")}});
+  Check(!unbound.value("ok", false) && unbound.at("error").at("code") == "installation_required",
+      "launcher used a saved installation instead of explicit selection");
+  const auto id = first.at("id").get<std::string>();
+  std::ofstream(f.root / "sessions" / (id + ".json")) << "broken receipt";
+  const auto unknown = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}});
+  Check(unknown.at("profiles")[0].at("activity") == "unavailable" && !unknown.at("issues").empty(),
+      "unobservable session was presented as stopped");
+  const auto broken_id = std::string(32, 'e');
+  fs::create_directory(f.root / "profiles" / broken_id);
+  std::ofstream(f.root / "profiles" / broken_id / "metadata.json") << "broken active metadata";
+  auto damaged = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}, {"ensureDefault", true}});
+  Check(damaged.value("ok", false) && damaged.at("profiles").size() == 1
+      && damaged.at("profiles")[0].at("id") == first.at("id") && damaged.at("issues").size() >= 2,
+      "default admission hid healthy profiles beside malformed active metadata");
+  fs::rename(f.root / "profiles" / broken_id, f.root / "archives" / broken_id);
+  damaged = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}, {"ensureDefault", true}});
+  Check(damaged.value("ok", false) && damaged.at("profiles").size() == 1 && !damaged.at("issues").empty(),
+      "default admission hid healthy profiles beside malformed archived metadata");
+#if _WIN32
+  Fixture existing;
+  const auto ordinary = existing.Call({{"apiVersion", 2}, {"operation", "ensure-default"}});
+  Check(ordinary.value("ok", false), "existing Default fixture failed");
+  fs::create_directory(existing.root / "archives" / broken_id);
+  std::ofstream(existing.root / "archives" / broken_id / "metadata.json") << "broken archive metadata";
+  const auto retained = existing.Call({{"apiVersion", 2}, {"operation", "launcher-state"}, {"ensureDefault", true}});
+  Check(retained.value("ok", false) && retained.at("profiles").size() == 1
+      && retained.at("profiles")[0].at("id") == ordinary.at("profile").at("id"),
+      "a malformed archive hid the existing Default identity");
+#endif
+}
 void CatalogLocationIsReadOnly()
 {
   const auto response=Json::parse(ExecuteCatalogRequest(Json{{"apiVersion",1},{"operation","catalog-location"}}.dump()));
@@ -387,7 +434,7 @@ void OrdinaryLaunchDoesNotRequestIsolation()
   fs::copy_file(executable,game/"prime.exe");
   OrdinaryChildren children;
   for (int attempt=0;attempt<2;++attempt) {
-    const auto launch=f.Call({{"apiVersion",2},{"operation","launch-ordinary"},{"id",id},{"gameDirectory",game.string()}});
+    const auto launch=f.Call({{"apiVersion",2},{"operation","launcher-launch"},{"id",id},{"gameDirectory",game.string()}});
     Check(launch.value("ok",false),launch.dump());children.Add(launch);
     Check(launch.at("readiness")=="ordinary" && !launch.at("started").get<std::string>().empty()
       && fs::u8path(launch.at("executable").get<std::string>())==fs::canonical(game/"prime.exe"),"ordinary launch omitted exact process snapshot");
@@ -701,7 +748,7 @@ int main(int argc,char** argv)
     }
 #endif
     if (argc==4 && std::string_view(argv[1])=="--hold-lease") return HoldLease(fs::u8path(argv[2]),argv[3]);
-    CatalogLocationIsReadOnly();ProcessDiagnosticsRetainTheOriginalObservation();LabelsAreExplicitAndAdvisory();
+    LauncherStateAndSelection();CatalogLocationIsReadOnly();ProcessDiagnosticsRetainTheOriginalObservation();LabelsAreExplicitAndAdvisory();
     BrowserChoicesAreExplicitAndClosed();BrowserCatalogOptionsFailBeforeStorage();
 #if _WIN32
     DefaultIsTypedMetadataOnly();NativeApiProjectsTypedDefault();InstallationRegistrationsBindPhysicalDirectories();OrdinaryLaunchDoesNotRequestIsolation();

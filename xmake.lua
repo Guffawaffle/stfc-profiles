@@ -69,6 +69,15 @@ for _, entry in ipairs({
     target_end()
 end
 if is_plat("windows") then
+    target("maintenance-tests")
+        set_kind("binary")
+        set_default(false)
+        set_encodings("utf-8")
+        add_deps("stfc-profiles-core")
+        add_files("tests/maintenance_test.cc")
+        add_syslinks("user32")
+        set_exceptions("cxx")
+    target_end()
     target("user-import-transfer-tests")
         set_kind("binary")
         add_deps("stfc-profiles", "stfc-profiles-native", {inherit = false})
@@ -98,6 +107,34 @@ target("stfc-profiles-native")
     add_defines("STFC_PROFILES_EXPORTS")
     set_exceptions("cxx")
 target_end()
+if is_plat("windows") then
+    target("stfc-profiles-windows-launcher")
+        set_kind("static")
+        set_default(false)
+        add_deps("stfc-profiles-core")
+        add_files("adapters/windows_launcher/launcher.cc", "adapters/windows_launcher/maintenance.cc")
+        add_syslinks("user32", "gdi32", "comctl32", "uxtheme", "dwmapi")
+        set_exceptions("cxx")
+    target_end()
+    -- Local presentation fixtures supply their own catalog/coordinator sinks.
+    -- Link the production view directly, never the real catalog/core owner.
+    for _, entry in ipairs({
+        {"windows-launcher-ui-tests", "launcher", "windows_launcher_ui_test"},
+        {"windows-maintenance-ui-tests", "maintenance", "windows_maintenance_ui_test"}
+    }) do
+        target(entry[1])
+            set_kind("binary")
+            set_default(false)
+            set_encodings("utf-8")
+            set_exceptions("cxx")
+            add_defines("NOMINMAX")
+            add_includedirs("include")
+            add_files("adapters/windows_launcher/" .. entry[2] .. ".cc", "tests/" .. entry[3] .. ".cc")
+            add_packages("nlohmann_json")
+            add_syslinks("user32", "gdi32", "comctl32", "shell32", "advapi32", "uxtheme", "dwmapi", "gdiplus")
+        target_end()
+    end
+end
 target("stfc-profiles-community-mod-adapter")
     set_kind("static")
     set_default(false)

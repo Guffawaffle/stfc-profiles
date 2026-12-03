@@ -21,6 +21,9 @@ in progress.
 - Game installation/update operations: part of the Profiles MVP, shared with
   Bridge under the [installation contract](docs/GAME_INSTALLATION_CONTRACT.md).
 - `stfc-profiles-runtime`: standalone bootstrap supplying profile isolation.
+- `stfc-profiles-windows-launcher`: native picker and session-maintenance views
+  over the shared catalog and coordinator. Consumers supply their own artwork
+  and runtime trust checks. See [session maintenance](docs/SESSION_MAINTENANCE.md).
 
 The profile-only tool and community mod are mutually exclusive distributions in
 one game installation. Both compile the same pinned library into their
@@ -50,6 +53,15 @@ not require mod headers. An explicit consumer root can be recorded for evidence:
 
 ```powershell
 pwsh -NoLogo -NoProfile -File .\scripts\Test.ps1 -CommunityModRoot D:/dev/stfc-mod
+```
+
+The native Windows picker and session-maintenance fixtures are opt-in local
+checks. They use disposable catalog/process sinks and do not operate an installed
+game. Optional `-Capture` saves fixture images alongside source, binary and
+command evidence in `artifacts/windows-launcher-tests/`:
+
+```powershell
+pwsh -NoLogo -NoProfile -File .\scripts\Test-WindowsLauncher.ps1 -Capture
 ```
 
 Adapter archive compilation does not qualify a game runtime. See

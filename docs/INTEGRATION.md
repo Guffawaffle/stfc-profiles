@@ -31,6 +31,39 @@ Game inspection and update requests follow the
 installation; the shared component owns admission, download/application and
 recovery. CLI integration is documented in [runtime and CLI](RUNTIME_AND_CLI.md).
 
+### Launcher consumers
+
+API 2 `launcher-state` returns the catalog projection, sessions and per-profile
+`activity` together under the catalog lock. Activity is `stopped`, `running`,
+`unavailable`, or `ordinary`. Ordinary sessions have no isolation receipt, so
+their absence never proves the game stopped. Issues remain visible. Snapshots
+are advisory; launching always revalidates the requested immutable ID.
+The Windows view explicitly requests `ensureDefault: true` for metadata-only
+creation when Default is absent. If the catalog cannot safely admit that
+identity, the response keeps the healthy profiles and a `default_unavailable`
+issue. It never guesses a new Default identity past damaged metadata.
+
+`launcher-launch` requires an explicit `id` and `gameDirectory` or
+`installationId`. It dispatches by catalog kind through the existing ordinary
+or isolated launch owner. It never uses a saved installation preference in place
+of this explicit selection. macOS isolated launch still requires its runtime
+and optional browser inputs; macOS ordinary app preparation remains host-owned.
+Both operations are also CLI commands with the same names.
+
+The optional `stfc-profiles-windows-launcher` native views are built from
+`adapters/windows_launcher/launcher.cc` and `maintenance.cc`. For the picker, a
+producer supplies the installation and a runtime-admission callback through
+`windows_launcher.h`. The picker retains the returned admission through launch
+readiness. The producer owns its binary
+trust checks; the shared core owns catalog and session admission. This adapter
+has no dependency on mod settings, feature globals or logging.
+`windows_maintenance.h` supplies the session-maintenance view and authenticated
+producer callbacks described in [session maintenance](SESSION_MAINTENANCE.md).
+The optional `WindowsLauncherAppearance` carries the producer's icon resource
+module/ID and taskbar application identity. The view applies native small/large
+window icons and sets the taskbar identity before showing UI. Artwork stays with
+the producer; the shared adapter contains no product branding or asset paths.
+
 Configuration Save/Restore and runtime configuration writes need the separate
 [canonical writer admission contract](CONFIGURATION_WRITER_CONTRACT.md), including
 durable reservations that survive process death before or after kernel execution

@@ -62,6 +62,14 @@ std::filesystem::path DefaultCatalogRoot();
 // dylib path. gameDirectory is the selected app's Contents/MacOS directory.
 // Optional macOS-only browser (chrome/edge) and browserMode (isolated or
 // incognito-test) are explicit launch inputs, never saved catalog selection.
+// Launcher clients use API 2 launcher-state (list + sessions + per-profile
+// activity: stopped/running/unavailable/ordinary) and launcher-launch (explicit
+// id and gameDirectory/installationId, dispatching by catalog kind). State is
+// advisory; launch revalidates identity and lifetime exclusions. Neither call
+// remembers a selection or infers which game account is signed in.
+// launcher-state ensureDefault=true explicitly requests metadata-only Default
+// creation when absent. Admission failures remain issues beside healthy profiles;
+// archived views cannot request creation.
 std::string ExecuteCatalogRequest(std::string_view request_utf8);
 
 } // namespace stfc::profiles

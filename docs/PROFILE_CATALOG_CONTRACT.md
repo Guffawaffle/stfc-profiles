@@ -424,6 +424,13 @@ identity, account data and archive state remain separate. See the accepted
 [game installation contract](GAME_INSTALLATION_CONTRACT.md) for locking, staging,
 verification, recovery and the initial full-image implementation boundary.
 
+Explicitly confirmed bulk close/update/restart is shared Profiles orchestration,
+including ordinary plus named sessions on one installation. It is separate from
+the updater's refusal to mutate a running installation. Only sessions captured
+as running are restored. The coordinator must accept the complete plan before
+the initiating game exits. See [session maintenance](SESSION_MAINTENANCE.md) for
+the reservation, snapshot, producer handoff and validation boundaries.
+
 ## Distribution and supersession
 
 The profile-only product and full community mod are mutually exclusive within

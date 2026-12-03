@@ -4,6 +4,7 @@
 #include "stfc_profiles/prefs_store.h"
 #include "stfc_profiles/session.h"
 #include "stfc_profiles/installation.h"
+#include "stfc_profiles/maintenance.h"
 #include <spud/detour.h>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +31,7 @@ const unsigned int STFCProfilesBrowserLaunchContractV1=1;
 #endif
 namespace {
 std::string requested_id;
+std::string maintenance_authorization;
 std::unique_ptr<stfc::profiles::SessionLease> session;
 std::unique_ptr<stfc::profiles::InstallationLease> installation;
 [[noreturn]] void Stop(const char* reason) noexcept
@@ -82,7 +84,8 @@ int InitHook(auto original,const char* name)
 {
   try {
     const auto root=stfc::profiles::DefaultCatalogRoot();
-    session=std::make_unique<stfc::profiles::SessionLease>(root,requested_id);
+    session=std::make_unique<stfc::profiles::SessionLease>(root,requested_id,
+        maintenance_authorization);
     const auto directory=session->Directory();
     const bool initialized=std::filesystem::exists(directory/"player_prefs.bin.initialized");
     const bool exists=std::filesystem::exists(directory/"player_prefs.bin");
@@ -111,7 +114,12 @@ void Initialize()
     const auto directory=std::filesystem::canonical(path.data()).parent_path();
 #endif
     const auto root=stfc::profiles::DefaultCatalogRoot();
-    installation=std::make_unique<stfc::profiles::InstallationLease>(root,directory,false);
+    maintenance_authorization=stfc::profiles::MaintenanceAuthorizationFromEnvironment();
+#if _WIN32
+    if(!maintenance_authorization.empty() && !SetEnvironmentVariableW(L"STFC_PROFILES_MAINTENANCE_TOKEN",nullptr))
+      throw std::runtime_error("Could not consume the child maintenance authorization.");
+#endif
+    installation=std::make_unique<stfc::profiles::InstallationLease>(root,directory,false,false,maintenance_authorization);
     stfc::profiles::CheckInstallationReady(root,directory);
     Parse();
     if (requested_id.empty()) return;
