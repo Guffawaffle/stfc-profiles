@@ -32,8 +32,10 @@ stopped. A new or uninspectable game remains a blocker at the final process and
 exclusive-installation checks.
 
 Working directories and their ancestor namespaces remain pinned through the
-operation, preserving relative `-ccm` routes. Only `-stfc-profile`, `-ccm` and
-`-logFile` operands are retained. Unknown or unobservable launch routes produce
+operation, preserving relative `-ccm` routes. Named launches retain only
+`-stfc-profile`, `-ccm` and `-logFile` operands. Ordinary launches also retain the
+official launcher's validated `--tracking_payload` and `--xsolla-locale` operands.
+Unknown or unobservable launch routes produce
 a generic needs-attention row before closure; raw unsupported arguments are
 not retained in plans or errors. No preferences, browser data or account identity
 are inspected.
@@ -84,6 +86,11 @@ They follow the Windows application theme and retain native accessible controls.
 Producer-supplied artwork remains outside the shared component.
 Both windows use the same copyable game-folder line in the footer, below the
 action buttons, including their compact layouts. Its slot is reserved at creation.
+
+The picker observes session activity automatically while idle. Background reads
+preserve the selected profile, typed name, focus and control geometry. Updates
+that would rebuild an open profile menu wait until it closes, preserving the
+player's browsing selection. Refresh remains available for an explicit reload.
 
 The preferred client areas are 620 by 566 logical pixels for the picker and
 900 by 636 for maintenance. A compact layout fits smaller monitor work areas,

@@ -7,6 +7,8 @@
 #include <gdiplus.h>
 #include <nlohmann/json.hpp>
 #include <atomic>
+#include <array>
+#include <cstdio>
 #include <future>
 #include <iostream>
 #include <initializer_list>
@@ -23,6 +25,8 @@ constexpr char stopped_id[] = "22222222222222222222222222222222";
 constexpr char running_id[] = "33333333333333333333333333333333";
 std::atomic<DWORD> ui_thread = 0;
 std::atomic_int requests = 0, admissions = 0, launches = 0, reply_mode = 0;
+std::atomic_int quiet_requests = 0, default_requests = 0, active_requests = 0;
+std::atomic_bool externally_running = true;
 std::atomic_bool inspecting = false, allow_inspection = false, launched = false;
 std::atomic_bool pause_refresh = false, refresh_waiting = false, allow_refresh = false;
 void Require(bool value, const char* message) {
@@ -158,6 +162,13 @@ bool Equal(const RECT& a, const RECT& b) {
   return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 Geometry Bounds(HWND window) {
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() {
+      if (previous)
+        SetThreadDpiAwarenessContext(previous);
+    }
+  } dpi_scope;
   Geometry geometry;
   Require(GetWindowRect(window, &geometry.outer) && GetClientRect(window, &geometry.client),
           "picker bounds were unavailable");
@@ -384,6 +395,83 @@ void Select(HWND window, int index) {
   Require(SendMessageW(combo, CB_SETCURSEL, index, 0) != CB_ERR, "fixture profile row was not selectable");
   SendMessageW(window, WM_COMMAND, MAKEWPARAM(101, CBN_SELCHANGE), reinterpret_cast<LPARAM>(combo));
 }
+std::wstring Row(HWND combo, int index) {
+  const auto length = SendMessageW(combo, CB_GETLBTEXTLEN, index, 0);
+  Require(length != CB_ERR, "fixture could not inspect a profile label");
+  std::wstring text(static_cast<std::size_t>(length) + 1, L'\0');
+  Require(SendMessageW(combo, CB_GETLBTEXT, index, reinterpret_cast<LPARAM>(text.data())) != CB_ERR,
+          "fixture could not read a profile label");
+  text.resize(static_cast<std::size_t>(length));
+  return text;
+}
+void QuietSessionChanges(HWND window, const Geometry& geometry) {
+  const auto defaults_before = default_requests.load();
+  const auto combo = GetDlgItem(window, 101), edit = GetDlgItem(window, 102), play = GetDlgItem(window, 103),
+             refresh = GetDlgItem(window, 106);
+  Select(window, 2);
+  Require(!IsWindowEnabled(play), "fixture running row was not initially blocked");
+  SetWindowTextW(edit, L"My unsaved profile name");
+  SendMessageW(edit, EM_SETSEL, 3, 8);
+  Focus(edit);
+  const auto unchanged = quiet_requests.load();
+  SendMessageW(combo, CB_SETITEMDATA, 2, 0x57F);
+  Wait([&] { return quiet_requests >= unchanged + 2; }, "idle session observation did not run automatically");
+  Require(SendMessageW(combo, CB_GETITEMDATA, 2, 0) == 0x57F,
+          "unchanged background observations replaced native combo rows");
+  int check = 0;
+  const auto draft_stayed = [&] {
+    ++check;
+    DWORD start = 0, end = 0;
+    SendMessageW(edit, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+    Require(Text(edit) == L"My unsaved profile name" && start == 3 && end == 8,
+            "background observation replaced a draft name or its edit selection");
+    Require(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 2 && IsWindowEnabled(refresh) && IsWindowEnabled(edit) &&
+                IsWindowEnabled(combo),
+            "background observation moved selection or disabled interactive controls");
+    try {
+      Unshifted(window, geometry);
+    } catch (...) {
+      std::cerr << "Automatic observation geometry check " << check << '\n';
+      throw;
+    }
+  };
+  draft_stayed();
+  Require(Focused() == edit, "idle observation stole draft edit focus");
+  externally_running = false;
+  Wait([&] { return IsWindowEnabled(play) && Row(combo, 2) == L"Already running"; },
+       "externally closed session stayed running without a manual Refresh");
+  Require(Text(GetDlgItem(window, 107)).find(L"already running") == std::wstring::npos,
+          "external closure left a stale selected-session status");
+  draft_stayed();
+  Require(Focused() == edit, "session activity refresh stole draft edit focus");
+  externally_running = true;
+  reply_mode = 3;
+  Wait([&] { return SendMessageW(combo, CB_GETCOUNT, 0, 0) == 33 && !IsWindowEnabled(play); });
+  Focus(combo);
+  SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0);
+  Require(SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0), "fixture dropdown did not open");
+  SendMessageW(combo, CB_SETTOPINDEX, 12, 0);
+  const auto top = SendMessageW(combo, CB_GETTOPINDEX, 0, 0);
+  Require(top == 12, "fixture dropdown did not expose its scrolled rows");
+  const auto open_requests = quiet_requests.load();
+  externally_running = false;
+  Wait([&] { return quiet_requests >= open_requests + 2; });
+  Require(SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0) && Row(combo, 2) == L"Already running (running)" &&
+              SendMessageW(combo, CB_GETTOPINDEX, 0, 0) == top,
+          "session observation interrupted an open, scrolled dropdown");
+  draft_stayed();
+  Require(Focused() == combo, "background observation stole dropdown focus");
+  SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+  Wait([&] { return IsWindowEnabled(play) && Row(combo, 2) == L"Already running"; },
+       "closed dropdown did not reconcile an externally stopped session");
+  draft_stayed();
+  reply_mode = 0;
+  Wait([&] { return SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
+  draft_stayed();
+  Require(default_requests == defaults_before, "idle session observation requested a Default catalog write");
+  Select(window, 1);
+  std::cout << "Picker automatic observation passed: external closure, idle stability, draft/focus and open dropdown\n";
+}
 Json Entry(const char* id, std::string name, const char* kind, const char* activity) {
   return {{"id", id}, {"name", std::move(name)}, {"kind", kind}, {"activity", activity}, {"revision", "fixture"}};
 }
@@ -471,6 +559,10 @@ void PickerWorkAreaMatrix() {
 
 namespace stfc::profiles {
 std::string ExecuteCatalogRequest(std::string_view request) {
+  struct RequestScope {
+    RequestScope() { Require(active_requests.fetch_add(1) == 0, "picker ran overlapping catalog requests"); }
+    ~RequestScope() { --active_requests; }
+  } request_scope;
   Require(GetCurrentThreadId() != ui_thread.load(), "catalog work ran on the UI thread");
   const auto parsed = Json::parse(request);
   Require(parsed.at("apiVersion") == 2, "picker changed catalog protocol");
@@ -484,6 +576,10 @@ std::string ExecuteCatalogRequest(std::string_view request) {
     return Json{{"ok", true}, {"profile", {{"id", stopped_id}}}, {"processId", 2026}, {"readiness", "ready"}}.dump();
   }
   Require(operation == "launcher-state", "fixture received an unexpected mutation");
+  if (parsed.value("ensureDefault", false))
+    ++default_requests;
+  else
+    ++quiet_requests;
   if (!inspecting.exchange(true))
     Wait([] { return allow_inspection.load(); });
   if (pause_refresh.exchange(false)) {
@@ -496,7 +592,14 @@ std::string ExecuteCatalogRequest(std::string_view request) {
   if (reply_mode != 2) {
     profiles.push_back(Entry(ordinary_id, "Default", "windows-user", "ordinary"));
     profiles.push_back(Entry(stopped_id, LongName(), "isolated", launched ? "running" : "stopped"));
-    profiles.push_back(Entry(running_id, "Already running", "isolated", "running"));
+    profiles.push_back(Entry(running_id, "Already running", "isolated", externally_running ? "running" : "stopped"));
+    if (reply_mode == 3) {
+      for (int index = 0; index != 30; ++index) {
+        std::array<char, 33> id{};
+        std::snprintf(id.data(), id.size(), "%032x", 100 + index);
+        profiles.push_back(Entry(id.data(), "Additional profile " + std::to_string(index), "isolated", "stopped"));
+      }
+    }
   }
   return Json{{"ok", true}, {"profiles", profiles}, {"issues", Json::array()}}.dump();
 }
@@ -561,13 +664,18 @@ int main() try {
            "native Enter did not activate the selected primary action");
       Require(admissions == 1, "launch admission did not stay explicit");
       Unshifted(window, geometry);
+      QuietSessionChanges(window, geometry);
       pause_refresh = true;
+      refresh_waiting = false;
+      const auto quiet_before = quiet_requests.load();
+      SendMessageW(window, WM_ACTIVATE, WA_ACTIVE, 0);
+      Wait([&] { return refresh_waiting.load() && quiet_requests > quiet_before; });
+      const auto explicit_before = default_requests.load();
       SendMessageW(refresh, BM_CLICK, 0, 0);
-      Wait([] { return refresh_waiting.load(); });
       Require(!IsWindowEnabled(play), "refresh loading admitted a launch");
       Unshifted(window, geometry);
       allow_refresh = true;
-      Wait([&] { return IsWindowEnabled(refresh); });
+      Wait([&] { return IsWindowEnabled(refresh) && default_requests > explicit_before; });
       Unshifted(window, geometry);
       reply_mode = 1;
       SendMessageW(refresh, BM_CLICK, 0, 0);
@@ -581,6 +689,16 @@ int main() try {
       Require((status_style & ES_READONLY) && (status_style & ES_MULTILINE) && (status_style & WS_VSCROLL),
               "long diagnostic is not in a fixed scrollable read-only multiline control");
       ScrollableDiagnostic(GetDlgItem(window, 107));
+      const auto error_text = Text(GetDlgItem(window, 107));
+      const auto error_line = SendDlgItemMessageW(window, 107, EM_GETFIRSTVISIBLELINE, 0, 0);
+      const auto failed_quiet = quiet_requests.load();
+      reply_mode = 0;
+      externally_running = true;
+      Wait([&] { return quiet_requests >= failed_quiet + 2; });
+      Require(Text(GetDlgItem(window, 107)) == error_text &&
+                  SendDlgItemMessageW(window, 107, EM_GETFIRSTVISIBLELINE, 0, 0) == error_line &&
+                  !IsWindowEnabled(play),
+              "quiet session updates replaced or scrolled an explicit error diagnostic");
       Capture(window, L"STFC_UI_FIXTURE_DIAGNOSTIC_CAPTURE");
       Unshifted(window, geometry);
       reply_mode = 2;
@@ -589,8 +707,11 @@ int main() try {
       Require(!IsWindowEnabled(play), "empty catalog was launchable");
       Unshifted(window, geometry);
       reply_mode = 0;
-      SendMessageW(refresh, BM_CLICK, 0, 0);
-      Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
+      Wait([&] {
+        return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3 &&
+               IsWindowEnabled(GetDlgItem(window, 105));
+      },
+           "quiet catalog recovery did not restore rows and Rename");
       Unshifted(window, geometry);
       Require(launches == 1 && admissions == 1, "inspection or selection launched another game");
       PostMessageW(window, WM_CLOSE, 0, 0);

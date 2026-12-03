@@ -225,20 +225,117 @@ void OrdinaryRestartAndContinuation() {
   Throws([&] { continuation.Restart({}, true); }, "Released maintenance authorization stayed usable");
   std::cout << "Stopped callback, authenticated continuation, ordinary restart and no-duplicate retry passed\n";
 }
-void InvalidRoute() {
+void OfficialLauncherRestart() {
   Fixture f;
-  f.Start(L" -unknown value");
-  for (int i = 0; i < 100; ++i) {
-    MaintenanceCoordinator c(f.catalog, f.game);
-    if (!c.Plan().sessions.empty()) {
-      Check(c.Plan().sessions[0].phase == "needs-attention", "Unknown route was accepted");
-      Throws([&] { c.Reserve(); }, "Unknown route could close a process");
-      std::cout << "Unknown arguments block before closure passed\n";
-      return;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  const auto payload = Utf8(fs::path(L"source=\u5e83\u544a banner & \"waffle\"; %20 C:\\end\\"));
+  const std::vector<std::string> expected{
+      "--tracking_payload", payload, "--xsolla-locale", "zh-Hant-TW", "-ccm", "alt.toml", "-logFile", "custom.log"};
+  f.Start(L" --tracking_payload \"source=\u5e83\u544a banner & \\\"waffle\\\"; %20 C:\\end\\\\\" --xsolla-locale zh-Hant-TW"
+          L" -ccm alt.toml -logFile custom.log", true);
+  f.Wait(1);
+  MaintenanceCoordinator c(f.catalog, f.game);
+  Check(c.Plan().sessions.size() == 1 && c.Plan().sessions[0].profile_id.empty() &&
+            c.Plan().sessions[0].arguments == expected && c.Plan().sessions[0].working_directory == f.cwd,
+        "Official ordinary launch route was not captured exactly");
+  const auto exported = c.ExportPlan();
+  c.ImportPlan(exported);
+  Check(c.Plan().sessions[0].arguments == expected, "Official arguments changed during plan round-trip");
+  for (const auto& locale : {"en", "en-US", "es-419", "pt-BR", "en-US-u-ca-gregory", "en-x-a"}) {
+    auto locale_plan = Json::parse(exported);
+    locale_plan["sessions"][0]["arguments"][3] = locale;
+    MaintenanceCoordinator imported(f.catalog, f.game);
+    imported.ImportPlan(locale_plan.dump());
+    Check(imported.Plan().sessions[0].arguments[3] == locale, "A supported locale did not round-trip unchanged");
   }
-  throw std::runtime_error("No unknown-route process observed");
+  for (const auto& invalid : std::vector<std::string>{"", std::string{"value\0tail", 10}, "value\rreturn",
+                                                    "value\nbreak", std::string(4097, 'a')}) {
+    auto invalid_plan = Json::parse(exported);
+    invalid_plan["sessions"][0]["arguments"][1] = invalid;
+    MaintenanceCoordinator imported(f.catalog, f.game);
+    Throws([&] { imported.ImportPlan(invalid_plan.dump()); },
+           "An empty, NUL, CR/LF or oversized tracking operand entered a restart plan");
+  }
+  auto named_plan = Json::parse(exported);
+  const std::string named_id = "0123456789abcdef0123456789abcdef";
+  named_plan["sessions"][0]["profileId"] = named_id;
+  named_plan["sessions"][0]["arguments"] = Json::array({"-stfc-profile", named_id, "--tracking_payload", payload});
+  MaintenanceCoordinator named_import(f.catalog, f.game);
+  Throws([&] { named_import.ImportPlan(named_plan.dump()); },
+         "Ordinary-only launcher flags entered a named restart plan");
+  c.Reserve();
+  const auto auth = c.Authorization();
+  c.Close({}, nullptr, std::chrono::seconds(10));
+  Check(c.Plan().phase == "stopped", "Official launcher session did not close normally");
+  MaintenanceCoordinator continuation(f.catalog, f.game);
+  continuation.AdoptContinuation(auth);
+  continuation.ImportPlan(c.ExportPlan());
+  continuation.Restart();
+  const auto pid = continuation.Plan().sessions[0].restarted_process_id;
+  Check(pid && continuation.Plan().sessions[0].phase == "started", "Official ordinary restart was not admitted");
+  const auto child = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+  Check(child != nullptr, "Could not retain disposable ordinary replacement");
+  f.children.push_back(child);
+  MaintenanceCoordinator observed(f.catalog, f.game);
+  Check(observed.Plan().sessions.size() == 1 && observed.Plan().sessions[0].arguments == expected &&
+            observed.Plan().sessions[0].working_directory == f.cwd && observed.Plan().sessions[0].profile_id.empty(),
+        "The replacement did not preserve exact official arguments and ordinary working directory");
+  c.ImportPlan(continuation.ExportPlan());
+  continuation.Restart({}, true);
+  Check(continuation.Plan().sessions[0].restarted_process_id == pid, "Official restart retry duplicated its child");
+  c.Release();
+  std::cout << "Official launcher arguments, locale variants, continuation and exact ordinary restart passed\n";
+}
+void InvalidRoute() {
+  const std::wstring payload = L"de305d54-75b4-431b-adb2-eb6b9e546014";
+  const std::vector<std::wstring> invalid{
+      L" -unknown value",
+      L" --tracking_payload",
+      L" --tracking_payload \"\"",
+      L" --tracking_payload \"value\rreturn\"",
+      L" --tracking_payload \"value\nbreak\"",
+      L" --tracking_payload " + payload + L" --tracking_payload " + payload,
+      L" --tracking_payload " + std::wstring(4097, L'a'),
+      L" --xsolla-login-token synthetic-not-a-credential",
+      L" --xsolla-common-payload synthetic-not-a-credential",
+      L" --xsolla-locale",
+      L" --xsolla-locale en --xsolla-locale fr",
+      L" --xsolla-locale en--US",
+      L" --xsolla-locale en-",
+      L" --xsolla-locale en_US",
+      L" --xsolla-locale en-a",
+      L" --xsolla-locale en-a-b-ca",
+      L" --xsolla-locale en-u-ca-U-nu",
+      L" --xsolla-locale \"en & start\"",
+      L" --xsolla-locale " + std::wstring(64, L'a'),
+      L" --xsolla-locale en-aaaaaaaa-bbbbbbbb-cccccccc-dddddddd-eeeeeeee-ffffffff-gggggggg",
+      L" --tracking_payload " + payload + L" --xsolla-locale en -ccm alt.toml -logFile custom.log -unknown value"};
+  for (const auto& arguments : invalid) {
+    Fixture f;
+    const auto pid = f.Start(arguments);
+    bool observed = false;
+    for (int i = 0; i < 100; ++i) {
+      MaintenanceCoordinator c(f.catalog, f.game);
+      if (!c.Plan().sessions.empty()) {
+        Check(c.Plan().sessions.size() == 1 && c.Plan().sessions[0].phase == "needs-attention",
+              "An unsupported ordinary route was accepted");
+        Check(c.Plan().sessions[0].arguments.empty(), "Unsupported raw arguments were retained");
+        Throws([&] { c.Reserve(); }, "An unsupported route could reserve maintenance");
+        Throws([&] { c.Close({}, nullptr, std::chrono::seconds(1)); }, "An unsupported route could close a process");
+        bool applied = false;
+        Throws([&] { c.WithStoppedInstallation([&](const InstallationLease&) { applied = true; }); },
+               "An unsupported route entered installation work");
+        Check(!applied, "An unsupported route invoked the stopped-installation callback");
+        const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+        Check(process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT, "Invalid-route refusal closed the game");
+        CloseHandle(process);
+        observed = true;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    Check(observed, "No invalid-route process observed");
+  }
+  std::cout << "Unknown, duplicate, missing, malformed and oversized official arguments block before closure/apply passed\n";
 }
 void CancelAndCloseTimeout() {
   Fixture f;
@@ -313,6 +410,7 @@ int main(int argc, char** argv) {
     PlanCapacity();
     ThirteenSessions();
     OrdinaryRestartAndContinuation();
+    OfficialLauncherRestart();
     InvalidRoute();
     CancelAndCloseTimeout();
     return 0;

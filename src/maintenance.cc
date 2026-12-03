@@ -21,6 +21,7 @@ namespace {
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr std::size_t SessionLimit = 256, PlanLimit = MaintenanceSnapshotByteLimit;
+constexpr std::size_t ArgumentLimit = 8;
 [[noreturn]] void Fail(const char* code, std::string message) { throw CatalogError(code, std::move(message)); }
 std::string Utf8(const fs::path& path) {
   const auto s = path.u8string();
@@ -31,16 +32,55 @@ fs::path Path(std::string_view s) {
     Fail("invalid_maintenance_plan", "Invalid maintenance path.");
   return fs::u8path(s);
 }
+bool LauncherLocale(std::string_view value) {
+  if (value.empty() || value.size() > 63)
+    return false;
+  const auto letter = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+  const auto alphanumeric = [&](char c) { return letter(c) || (c >= '0' && c <= '9'); };
+  bool first = true, needs_operand = false, private_use = false;
+  std::set<char> extensions;
+  for (std::size_t offset = 0; offset < value.size();) {
+    const auto end = value.find('-', offset);
+    const auto part = value.substr(offset, end == value.npos ? value.size() - offset : end - offset);
+    if (part.empty() || part.size() > 8 || !std::ranges::all_of(part, alphanumeric))
+      return false;
+    if (first) {
+      if (part.size() < 2 || !std::ranges::all_of(part, letter))
+        return false;
+      first = false;
+    } else if (private_use)
+      needs_operand = false;
+    else if (part.size() == 1) {
+      if (needs_operand)
+        return false;
+      const auto key = part[0] >= 'A' && part[0] <= 'Z' ? static_cast<char>(part[0] - 'A' + 'a') : part[0];
+      if (!extensions.insert(key).second)
+        return false;
+      private_use = key == 'x';
+      needs_operand = true;
+    } else
+      needs_operand = false;
+    if (end == value.npos)
+      break;
+    offset = end + 1;
+    if (offset == value.size())
+      return false;
+  }
+  return !needs_operand;
+}
 void Args(const std::vector<std::string>& args, std::string_view id) {
-  if (args.size() > 6 || args.size() % 2)
+  if (args.size() > ArgumentLimit || args.size() % 2)
     Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
   std::set<std::string> flags;
   std::string selected;
   for (std::size_t i = 0; i < args.size(); i += 2) {
     const auto& flag = args[i];
     const auto& value = args[i + 1];
-    if ((flag != "-stfc-profile" && flag != "-ccm" && flag != "-logFile") || !flags.insert(flag).second ||
+    const bool official = id.empty() && (flag == "--tracking_payload" || flag == "--xsolla-locale");
+    if ((flag != "-stfc-profile" && flag != "-ccm" && flag != "-logFile" && !official) || !flags.insert(flag).second ||
         value.empty() || value.size() > 4096 || value.find_first_of("\0\r\n", 0, 3) != value.npos)
+      Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
+    if (flag == "--xsolla-locale" && !LauncherLocale(value))
       Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
     if (flag == "-stfc-profile") {
       if (!ValidId(value))
@@ -273,7 +313,7 @@ void Route(HANDLE process, MaintenanceSession& row) {
     Fail("maintenance_route_unknown", "The game's launch route is invalid.");
   }
   try {
-    if (argc > 7)
+    if (argc > ArgumentLimit + 1)
       Fail("maintenance_route_unknown", "The game uses unsupported launch arguments.");
     if (!SamePath(fs::canonical(argv[0]), row.executable))
       Fail("maintenance_route_unknown", "The game's executable route is ambiguous.");

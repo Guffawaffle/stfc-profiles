@@ -6,6 +6,7 @@
 #include <Windows.h>
 #include <shobjidl.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <array>
 #include <exception>
 #include <stdexcept>
@@ -17,6 +18,8 @@ namespace stfc::profiles {
 namespace {
 using Json = nlohmann::json;
 constexpr UINT completed = WM_APP + 41;
+constexpr UINT reconcile = WM_APP + 42;
+constexpr UINT_PTR observation_timer = 1;
 enum Control {
   profiles = 101,
   name,
@@ -72,10 +75,10 @@ struct Window {
   WindowsLauncherAppearance appearance;
   std::filesystem::path game;
   std::function<std::unique_ptr<LauncherAdmission>()> admit;
-  Json entries = Json::array(), reply;
+  Json entries = Json::array(), issues = Json::array(), reply, observation_reply, deferred_reply, pending_request;
   std::string error, selection, completed_selection;
   std::thread worker;
-  bool busy = false;
+  bool busy = false, observing = false, observe_again = false, ready = false, status_error = false;
 };
 void Layout(HWND window, Window& state) {
   const auto& layout = state.layout;
@@ -111,16 +114,23 @@ void Enable(HWND window, bool enabled) {
   for (const int id : {profiles, name, play, create, rename, refresh})
     EnableWindow(GetDlgItem(window, id), enabled);
 }
-void Select(HWND window, Window& state) {
+void Select(HWND window, Window& state, bool edit_name = true, bool replace_status = true) {
   const auto selected = SendDlgItemMessageW(window, profiles, CB_GETCURSEL, 0, 0);
   if (selected == CB_ERR || static_cast<std::size_t>(selected) >= state.entries.size())
     return;
   const auto& entry = state.entries[static_cast<std::size_t>(selected)];
   state.selection = entry.at("id").get<std::string>();
-  SetDlgItemTextW(window, name, Wide(entry.at("name").get<std::string>()).c_str());
+  if (edit_name)
+    SetDlgItemTextW(window, name, Wide(entry.at("name").get<std::string>()).c_str());
   const auto activity = entry.value("activity", std::string{"unavailable"});
-  state.theme.Error(GetDlgItem(window, status), false);
-  EnableWindow(GetDlgItem(window, play), activity == "stopped" || activity == "ordinary");
+  if (replace_status) {
+    state.status_error = false;
+    state.theme.Error(GetDlgItem(window, status), false);
+  }
+  EnableWindow(GetDlgItem(window, play),
+               !state.status_error && (activity == "stopped" || activity == "ordinary"));
+  if (!replace_status)
+    return;
   Text(window,
        entry.at("kind") == "windows-user" ? L"Uses your existing Windows login and normal game settings."
        : activity == "running"            ? L"This profile is already running."
@@ -128,45 +138,130 @@ void Select(HWND window, Window& state) {
            ? L"This profile needs attention. Refresh before launching."
            : L"Uses this profile's saved login, settings and sign-in browser. A new profile starts at sign-in.");
 }
-void Populate(HWND window, Window& state) {
-  state.entries = state.reply.at("profiles");
-  SendDlgItemMessageW(window, profiles, CB_RESETCONTENT, 0, 0);
+std::wstring Label(const Json& entry) {
+  auto label = entry.at("name").get<std::string>();
+  if (entry.at("kind") == "windows-user")
+    label += " (existing setup)";
+  else if (entry.value("activity", std::string{}) == "running")
+    label += " (running)";
+  else if (entry.value("activity", std::string{}) == "unavailable")
+    label += " (needs attention)";
+  return Wide(label);
+}
+void Populate(HWND window, Window& state, bool quiet = false) {
+  const auto& next = state.reply.at("profiles");
+  const auto& issues = state.reply.at("issues");
+  if (quiet && state.entries == next && state.issues == issues)
+    return;
+  const auto current = SendDlgItemMessageW(window, profiles, CB_GETCURSEL, 0, 0);
+  std::string previous_activity, previous_kind;
+  if (quiet && current != CB_ERR && static_cast<std::size_t>(current) < state.entries.size()) {
+    const auto& entry = state.entries[static_cast<std::size_t>(current)];
+    state.selection = entry.at("id").get<std::string>();
+    previous_activity = entry.value("activity", std::string{});
+    previous_kind = entry.at("kind").get<std::string>();
+  }
+  const auto previous_selection = state.selection;
+  const bool issues_changed = state.issues != issues;
+  const auto top = SendDlgItemMessageW(window, profiles, CB_GETTOPINDEX, 0, 0);
+  bool same_rows = quiet && state.entries.size() == next.size();
+  for (std::size_t i = 0; same_rows && i < next.size(); ++i)
+    same_rows = state.entries[i].at("id") == next[i].at("id");
+  if (!same_rows)
+    SendDlgItemMessageW(window, profiles, CB_RESETCONTENT, 0, 0);
   int selected = 0;
-  for (std::size_t i = 0; i < state.entries.size(); ++i) {
-    const auto& entry = state.entries[i];
+  bool labels_changed = !same_rows;
+  for (std::size_t i = 0; i < next.size(); ++i) {
+    const auto& entry = next[i];
     if (state.selection.empty() && entry.at("kind") == "windows-user")
       selected = static_cast<int>(i);
-    auto label = entry.at("name").get<std::string>();
-    if (entry.at("kind") == "windows-user")
-      label += " (existing setup)";
-    else if (entry.value("activity", std::string{}) == "running")
-      label += " (running)";
-    else if (entry.value("activity", std::string{}) == "unavailable")
-      label += " (needs attention)";
-    const auto wide = Wide(label);
-    SendDlgItemMessageW(window, profiles, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide.c_str()));
+    const auto wide = Label(entry);
+    if (!same_rows)
+      SendDlgItemMessageW(window, profiles, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wide.c_str()));
+    else if (wide != Label(state.entries[i])) {
+      SendDlgItemMessageW(window, profiles, CB_DELETESTRING, i, 0);
+      SendDlgItemMessageW(window, profiles, CB_INSERTSTRING, i, reinterpret_cast<LPARAM>(wide.c_str()));
+      labels_changed = true;
+    }
     if (entry.at("id").get<std::string>() == state.selection)
       selected = static_cast<int>(i);
   }
+  state.entries = next;
+  state.issues = issues;
+  state.ready = true;
   if (!state.entries.empty()) {
-    SendDlgItemMessageW(window, profiles, CB_SETCURSEL, selected, 0);
-    Select(window, state);
+    EnableWindow(GetDlgItem(window, rename), TRUE);
+    if (labels_changed)
+      SendDlgItemMessageW(window, profiles, CB_SETCURSEL, selected, 0);
+    const auto& entry = state.entries[static_cast<std::size_t>(selected)];
+    const bool changed = entry.at("id") != previous_selection || entry.at("kind") != previous_kind ||
+                         entry.value("activity", std::string{}) != previous_activity || issues_changed;
+    Select(window, state, !quiet, !quiet || (!state.status_error && changed));
   } else {
     state.selection.clear();
-    SetDlgItemTextW(window, name, L"");
+    if (!quiet)
+      SetDlgItemTextW(window, name, L"");
     EnableWindow(GetDlgItem(window, play), FALSE);
     EnableWindow(GetDlgItem(window, rename), FALSE);
-    Text(window, L"No saved profiles are available. Enter a name to create one, or refresh to check again.");
+    if (!quiet || !state.status_error)
+      Text(window, L"No saved profiles are available. Enter a name to create one, or refresh to check again.");
   }
-  if (!state.reply.at("issues").empty())
+  if (quiet && labels_changed && top != CB_ERR && !state.entries.empty())
+    SendDlgItemMessageW(window, profiles, CB_SETTOPINDEX,
+                        std::min<std::size_t>(static_cast<std::size_t>(top), state.entries.size() - 1), 0);
+  if (!state.issues.empty() && (!quiet || !state.status_error))
     Text(window, L"Some profiles need attention. Their catalog or session data could not be verified.");
+}
+void Observe(HWND window, Window& state, bool fresh = false) {
+  if (!state.ready || state.busy)
+    return;
+  if (state.observing) {
+    state.observe_again |= fresh;
+    return;
+  }
+  if (state.worker.joinable())
+    state.worker.join();
+  state.observation_reply = nullptr;
+  state.observing = true;
+  try {
+    state.worker = std::thread([window, &state] {
+      try {
+        // Idle observation must not create Default or take over a player's
+        // diagnostic. Explicit Refresh continues to report catalog failures.
+        state.observation_reply = Call({{"operation", "launcher-state"}});
+      } catch (...) {
+      }
+      PostMessageW(window, completed, 0, 0);
+    });
+  } catch (...) {
+    state.observing = false;
+  }
+}
+void Reconcile(HWND window, Window& state) {
+  if (state.busy || SendDlgItemMessageW(window, profiles, CB_GETDROPPEDSTATE, 0, 0))
+    return;
+  if (!state.deferred_reply.is_null()) {
+    state.reply = std::exchange(state.deferred_reply, Json{});
+    Populate(window, state, true);
+  }
 }
 void Begin(HWND window, Window& state, Json request) {
   if (state.busy)
     return;
+  if (state.observing) {
+    // An explicit action waits for the one observer instead of racing it or
+    // losing a click. The observer's result will not overwrite this operation.
+    state.pending_request = std::move(request);
+    state.busy = true;
+    Enable(window, false);
+    return;
+  }
   if (state.worker.joinable())
     state.worker.join();
   state.busy = true;
+  state.observe_again = false;
+  state.deferred_reply = nullptr;
+  state.status_error = false;
   state.error.clear();
   state.completed_selection.clear();
   state.theme.Error(GetDlgItem(window, status), false);
@@ -265,9 +360,35 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         SendMessageW(window, WM_CLOSE, 0, 0);
         return 0;
       }
+      if (message == WM_TIMER && wparam == observation_timer && !IsIconic(window)) {
+        Observe(window, *state);
+        return 0;
+      }
+      if (message == WM_ACTIVATE && LOWORD(wparam) != WA_INACTIVE)
+        Observe(window, *state, true);
+      if (message == reconcile) {
+        Reconcile(window, *state);
+        Observe(window, *state, true);
+        return 0;
+      }
     }
     if (state && message == completed) {
       state->worker.join();
+      if (state->observing) {
+        state->observing = false;
+        if (!state->pending_request.is_null()) {
+          const auto request = std::exchange(state->pending_request, Json{});
+          state->busy = false;
+          Begin(window, *state, request);
+          return 0;
+        }
+        if (!state->observation_reply.is_null())
+          state->deferred_reply = std::exchange(state->observation_reply, Json{});
+        Reconcile(window, *state);
+        if (std::exchange(state->observe_again, false))
+          Observe(window, *state);
+        return 0;
+      }
       state->busy = false;
       Enable(window, true);
       SendDlgItemMessageW(window, progress, PBM_SETMARQUEE, FALSE, 0);
@@ -276,6 +397,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
       if (state->error.empty())
         Populate(window, *state);
       else {
+        state->status_error = true;
         state->theme.Error(GetDlgItem(window, status), true);
         EnableWindow(GetDlgItem(window, play), FALSE);
         Text(window, Wide(state->error));
@@ -284,6 +406,15 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     }
     if (state && message == WM_COMMAND && !state->busy) {
       const auto id = LOWORD(wparam);
+      if (id == profiles && (HIWORD(wparam) == CBN_DROPDOWN || HIWORD(wparam) == CBN_CLOSEUP)) {
+        if (HIWORD(wparam) == CBN_DROPDOWN)
+          Observe(window, *state, true);
+        else
+          // Selection notifications can follow CLOSEUP. Reconcile only once
+          // the native dropdown has finished applying that user's selection.
+          PostMessageW(window, reconcile, 0, 0);
+        return 0;
+      }
       if (id == profiles && HIWORD(wparam) == CBN_SELCHANGE) {
         Select(window, *state);
         return 0;
@@ -320,10 +451,16 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
       return 0;
     }
   } catch (const std::exception& error) {
-    if (state)
+    if (state) {
+      state->status_error = true;
       state->theme.Error(GetDlgItem(window, status), true);
+    }
     Text(window, Wide(error.what()));
   } catch (...) {
+    if (state) {
+      state->status_error = true;
+      state->theme.Error(GetDlgItem(window, status), true);
+    }
     Text(window, L"The profile window could not complete the operation.");
   }
   return DefWindowProcW(window, message, wparam, lparam);
@@ -397,6 +534,8 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
     Layout(window, state);
     ShowWindow(window, SW_SHOWNORMAL);
     Begin(window, state, {{"operation", "launcher-state"}});
+    if (!SetTimer(window, observation_timer, 1000, nullptr))
+      throw std::runtime_error("The profile session observer could not start.");
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
       if (!IsDialogMessageW(window, &message)) {
