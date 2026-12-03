@@ -430,7 +430,7 @@ int main(int argc, char** argv) try {
   if (mode == "layout-stability") MaintenanceWorkAreaMatrix();
   fixture_mode = mode;
   ui_thread = GetCurrentThreadId();
-  WindowsMaintenanceOptions options; options.update = true; options.target_label = "fixture";
+  WindowsMaintenanceOptions options; options.update = mode != "restart-preview"; options.target_label = "fixture";
   options.accepted = [&](const MaintenancePlan& plan, bool reopen) {
     Worker(); Require(plan.sessions.size() == (mode == "layout-stability" ? 34u : 13u)
         && reopen == !mode.starts_with("no-reopen"), "acceptance did not receive captured mixed session plan");
@@ -459,13 +459,28 @@ int main(int argc, char** argv) try {
     Require(!IsWindowEnabled(action), "loading preview was prematurely confirmable");
     allow_inspection = true;
     const auto count = mode == "layout-stability" ? 34 : 13;
-    const auto action_label = L"Update and restart " + std::to_wstring(count);
+    const auto action_label = options.update ? L"Update and restart " + std::to_wstring(count)
+        : L"Restart " + std::to_wstring(count) + L" sessions";
     Wait([&] { return IsWindowEnabled(action) && Text(action) == action_label; });
     Unshifted(window, geometry, "loaded");
     Require(SendMessageW(GetDlgItem(window, 201), LVM_GETITEMCOUNT, 0, 0) == count, "list did not display the captured sessions");
     Require(Text(GetDlgItem(window, 202)).find(mode == "layout-stability" ? L"33 profiles + 1 ordinary" : L"12 profiles + 1 ordinary") != std::wstring::npos,
         "summary did not include the ordinary session");
     Require(Text(action) == action_label, "confirmation did not disclose total affected sessions");
+    const auto reopen = GetDlgItem(window, 205);
+    Require((GetWindowLongPtrW(reopen, GWL_STYLE) & BS_TYPEMASK) == BS_AUTOCHECKBOX
+        && SendMessageW(reopen, BM_GETCHECK, 0, 0) == BST_CHECKED,
+        "styled reopening control lost its native auto-checkbox type or initial checked state");
+    if (mode == "restart-preview") {
+      Require(!IsWindowEnabled(reopen) && Text(reopen) == L"Reopen these running sessions"
+          && Text(window) == L"Restart STFC sessions",
+          "restart-only preview did not disclose its fixed checked reopening choice");
+      FitsCurrentWorkArea(window, {201, 202, 203, 204, 205, 206, 207, 208, 209, 210});
+      PresentationEventsStayFixed(window, geometry);
+      Require(!IsWindowEnabled(reopen) && SendMessageW(reopen, BM_GETCHECK, 0, 0) == BST_CHECKED
+          && (GetWindowLongPtrW(reopen, GWL_STYLE) & BS_TYPEMASK) == BS_AUTOCHECKBOX,
+          "presentation notifications changed the disabled native restart-only checkbox");
+    }
     if (mode == "layout-stability") {
       FitsCurrentWorkArea(window, {201, 202, 203, 204, 205, 206, 207, 208, 209, 210});
       PresentationEventsStayFixed(window, geometry);
@@ -479,9 +494,21 @@ int main(int argc, char** argv) try {
           "presentation recovery started a session operation");
       Unshifted(window, geometry, "Refresh after rejected DPI");
       FixedHeaderGestures(window, geometry);
+      Require(IsWindowEnabled(reopen), "update preview did not permit choosing whether to reopen");
+      Focus(reopen);
+      for (const bool checked : {false, true}) {
+        PostMessageW(reopen, WM_KEYDOWN, VK_SPACE, 0);
+        PostMessageW(reopen, WM_KEYUP, VK_SPACE, static_cast<LPARAM>(0xc0000001));
+        const auto expected_label = checked ? action_label : L"Close sessions and update";
+        Wait([&] { return SendMessageW(reopen, BM_GETCHECK, 0, 0) == (checked ? BST_CHECKED : BST_UNCHECKED)
+            && Text(action) == expected_label; }, "native checkbox Space did not update the reopening choice");
+        Require((GetWindowLongPtrW(reopen, GWL_STYLE) & BS_TYPEMASK) == BS_AUTOCHECKBOX,
+            "native Space changed the reopening checkbox type");
+        Unshifted(window, geometry, "native checkbox Space");
+      }
     }
     Capture(window);
-    if (mode == "cancel") {
+    if (mode == "cancel" || mode == "restart-preview") {
       const auto cancel = GetDlgItem(window, 207);
       Focus(cancel);
       Require((GetWindowLongPtrW(cancel, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
@@ -584,7 +611,8 @@ int main(int argc, char** argv) try {
   });
   const auto result = ShowWindowsMaintenance(L"C:/fixture/catalog", L"C:/fixture/game", options);
   controller.get();
-  if (mode == "cancel") Require(!result.accepted && !result.completed && reservations == 0 && applies == 0,
+  if (mode == "cancel" || mode == "restart-preview") Require(!result.accepted && !result.completed
+      && !result.applied && reservations == 0 && applies == 0 && accepted == 0 && starts == 0,
       "cancelling preview mutated maintenance state");
   else if (mode == "acceptance-failure" || mode == "long-error") Require(result.accepted && !result.completed && !result.error.empty(),
       "handoff refusal was not reported");

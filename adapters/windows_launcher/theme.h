@@ -84,6 +84,41 @@ class Theme {
     }
     return DefSubclassProc(window, message, wparam, lparam);
   }
+  static LRESULT CALLBACK CheckBoxProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
+                                            UINT_PTR id, DWORD_PTR reference) {
+    const auto& theme=*reinterpret_cast<const Theme*>(reference);
+    if(message==WM_ERASEBKGND) return 1;
+    if(message==WM_PAINT || message==WM_PRINTCLIENT) {
+      PAINTSTRUCT paint{};
+      const auto dc=message==WM_PRINTCLIENT?reinterpret_cast<HDC>(wparam):BeginPaint(window,&paint);
+      const auto saved=SaveDC(dc);RECT client{};GetClientRect(window,&client);
+      FillRect(dc,&client,GetPropW(window,surface_property)?theme.surface_brush_:theme.background_brush_);
+      const bool enabled=IsWindowEnabled(window)!=FALSE;
+      const bool checked=SendMessageW(window,BM_GETCHECK,0,0)==BST_CHECKED;
+      const auto ink=enabled?theme.text:theme.muted;
+      RECT box{0,(client.bottom-theme.Px(16))/2,theme.Px(16),(client.bottom+theme.Px(16))/2};
+      const auto fill=checked?(enabled?theme.accent:Blend(theme.muted,theme.background,40)):theme.field;
+      theme.Round(dc,box,fill,enabled?theme.border:theme.muted,3);
+      if(checked) {
+        const auto pen=CreatePen(PS_SOLID,std::max(1,theme.Px(2)),enabled?theme.on_accent:ink);
+        const auto old=SelectObject(dc,pen);
+        MoveToEx(dc,box.left+theme.Px(3),box.top+theme.Px(8),nullptr);
+        LineTo(dc,box.left+theme.Px(7),box.top+theme.Px(12));
+        LineTo(dc,box.left+theme.Px(13),box.top+theme.Px(4));
+        SelectObject(dc,old);DeleteObject(pen);
+      }
+      wchar_t label[256]{};GetWindowTextW(window,label,256);
+      auto text=client;text.left+=theme.Px(24);
+      SelectObject(dc,theme.body_);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,ink);
+      DrawTextW(dc,label,-1,&text,DT_SINGLELINE|DT_VCENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+      if(GetFocus()==window && !(SendMessageW(window,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)) DrawFocusRect(dc,&text);
+      RestoreDC(dc,saved);if(message==WM_PAINT) EndPaint(window,&paint);return 0;
+    }
+    if(message==WM_NCDESTROY) RemoveWindowSubclass(window,CheckBoxProcedure,id);
+    const auto result=DefSubclassProc(window,message,wparam,lparam);
+    if(message==BM_SETCHECK || message==BM_SETSTATE || message==WM_ENABLE) InvalidateRect(window,nullptr,FALSE);
+    return result;
+  }
   static LRESULT CALLBACK ProgressProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam,
                                             UINT_PTR id, DWORD_PTR reference) {
     auto& state = *reinterpret_cast<ProgressState*>(reference);
@@ -376,7 +411,8 @@ public:
     SetFont(child, font);
     if (lstrcmpW(kind, L"BUTTON") == 0 && (styles & BS_TYPEMASK) == BS_OWNERDRAW)
       SetWindowSubclass(child, ButtonProcedure, 1, 0);
-    else if (lstrcmpW(kind, L"BUTTON") == 0) SetWindowTheme(child, L"", L"");
+    else if (lstrcmpW(kind, L"BUTTON") == 0 && (styles & BS_TYPEMASK) == BS_AUTOCHECKBOX)
+      SetWindowSubclass(child,CheckBoxProcedure,1,reinterpret_cast<DWORD_PTR>(this));
     if (lstrcmpW(kind, L"EDIT") == 0 && (styles & ES_READONLY) && (styles & ES_MULTILINE))
       SetWindowSubclass(child, ReadOnlyProcedure, 1, 0);
     if (styles & WS_VSCROLL)
