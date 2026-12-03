@@ -151,7 +151,10 @@ void Begin(HWND window, Window& state, Json request) {
     catch (...) { state.error = "The profile operation could not finish. Check sessions before retrying a launch."; }
     PostMessageW(window, completed, 0, 0);
   });
-  } catch (...) { state.busy = false; Enable(window, true); throw; }
+  } catch (...) {
+    SendDlgItemMessageW(window, progress, PBM_SETMARQUEE, FALSE, 0);
+    state.busy = false; Enable(window, true); throw;
+  }
 }
 LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
   auto* state = reinterpret_cast<Window*>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -179,7 +182,12 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
       if (message == DM_GETDEFID) return MAKELRESULT(play, DC_HASDEFID);
       if (message == WM_DPICHANGED) { state->theme.DpiChanged(window, wparam, lparam); FitLayout(window,*state);Layout(window, *state); return 0; }
       if (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED) {
+        windows_ui::RequireUsableClient(state->theme.AvailableClient(window,GetDpiForWindow(window),state->theme.WorkArea(window)));
         state->theme.Attach(window);FitLayout(window,*state); Layout(window, *state); InvalidateRect(window, nullptr, TRUE); return 0;
+      }
+      if (message == WM_WINDOWPOSCHANGED && GetDlgItem(window,play)
+          && GetDpiForWindow(window)==state->theme.dpi && state->theme.WorkAreaChanged(window)) {
+        FitLayout(window,*state);Layout(window,*state);InvalidateRect(window,nullptr,TRUE);
       }
       if (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL) { SendMessageW(window, WM_CLOSE, 0, 0); return 0; }
     }

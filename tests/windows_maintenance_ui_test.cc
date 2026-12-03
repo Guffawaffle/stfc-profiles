@@ -20,7 +20,7 @@ namespace {
 using namespace stfc::profiles;
 using namespace std::chrono_literals;
 std::atomic_int accepted = 0, applies = 0, finalized = 0, starts = 0, retries = 0, reservations = 0;
-std::atomic_int releases = 0;
+std::atomic_int releases = 0, refreshes = 0;
 std::atomic<DWORD> ui_thread = 0;
 std::atomic_bool inspected = false, allow_inspection = false;
 std::atomic_bool progress_waiting = false, allow_progress = false;
@@ -190,6 +190,77 @@ void PresentationEventsStayFixed(HWND window, const Geometry& expected) {
     SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
   }
   Unshifted(window, expected, "WM_DPICHANGED");
+  WINDOWPOS unchanged{window, nullptr, 0, 0, 0, 0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE};
+  SendMessageW(window, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&unchanged));
+  Unshifted(window, expected, "same-work-area WM_WINDOWPOSCHANGED");
+}
+void RejectedDpiKeepsPresentation(HWND window, const Geometry& expected) {
+  std::map<HWND, HFONT> fonts;
+  for (const auto& [control, rect] : expected.controls) {
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+    if (font) fonts.emplace(control, font);
+  }
+  Require(!fonts.empty(), "session fixture did not expose native fonts");
+  {
+    struct DpiScope {
+      DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+    } dpi_scope;
+    RECT suggested{}; Require(GetWindowRect(window, &suggested), "rejected-DPI bounds unavailable");
+    SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(60000, 60000), reinterpret_cast<LPARAM>(&suggested));
+  }
+  Unshifted(window, expected, "rejected WM_DPICHANGED");
+  for (const auto& [control, font] : fonts) {
+    LOGFONTW description{};
+    Require(reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) == font
+        && GetObjectW(font, sizeof(description), &description) == sizeof(description),
+        "rejected session DPI transition replaced or invalidated a live control font");
+  }
+  Require(Text(GetDlgItem(window, 203)).find(L"display scale") != std::wstring::npos,
+      "rejected session DPI transition did not explain the unsupported display scale");
+}
+void SameDpiMonitorMoves(HWND window, const Geometry& expected) {
+  {
+    struct DpiScope {
+      DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+    } dpi_scope;
+    std::vector<HMONITOR> monitors;
+    Require(EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM value) -> BOOL {
+      reinterpret_cast<std::vector<HMONITOR>*>(value)->push_back(monitor); return TRUE;
+    }, reinterpret_cast<LPARAM>(&monitors)), "fixture monitor inventory unavailable");
+    const auto initial_monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    const auto dpi = GetDpiForWindow(window);
+    RECT original{}; Require(GetWindowRect(window, &original), "fixture restore bounds unavailable");
+    int checked = 0;
+    for (const auto monitor : monitors) {
+      if (monitor == initial_monitor) continue;
+      MONITORINFO info{sizeof(info)};
+      Require(GetMonitorInfoW(monitor, &info), "fixture target work area unavailable");
+      const auto probe = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+          info.rcWork.left + 4, info.rcWork.top + 4, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+      Require(probe != nullptr, "fixture monitor DPI probe could not be created");
+      const auto target_dpi = GetDpiForWindow(probe); DestroyWindow(probe);
+      if (target_dpi != dpi) continue;
+      Require(SetWindowPos(window, nullptr, info.rcWork.left + 8, info.rcWork.top + 8, 0, 0,
+          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE), "fixture monitor move failed");
+      Require(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == monitor,
+          "fixture did not reach the intended same-DPI monitor");
+      FitsCurrentWorkArea(window, {201, 202, 203, 204, 205, 206, 207, 208, 209, 210});
+      const auto moved = Bounds(window);
+      WINDOWPOS unchanged{window, nullptr, 0, 0, 0, 0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE};
+      SendMessageW(window, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&unchanged));
+      Unshifted(window, moved, "same-work-area notification after monitor move");
+      ++checked;
+    }
+    Require(SetWindowPos(window, nullptr, original.left, original.top,
+        original.right - original.left, original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE),
+        "fixture monitor restore failed");
+    std::cout << "Session same-DPI monitor moves checked: " << checked << '\n';
+  }
+  Unshifted(window, expected, "restored original monitor");
 }
 void FixedHeaderGestures(HWND window, const Geometry& expected) {
   const auto header = reinterpret_cast<HWND>(SendMessageW(GetDlgItem(window, 201), LVM_GETHEADER, 0, 0));
@@ -297,7 +368,7 @@ MaintenanceCoordinator::MaintenanceCoordinator(const std::filesystem::path&, con
 }
 MaintenanceCoordinator::~MaintenanceCoordinator() = default;
 const MaintenancePlan& MaintenanceCoordinator::Plan() const noexcept { return impl_->plan; }
-void MaintenanceCoordinator::Refresh() { Worker(); }
+void MaintenanceCoordinator::Refresh() { Worker(); ++refreshes; }
 void MaintenanceCoordinator::SetReopen(bool reopen) {
   Worker(); for (auto& session : impl_->plan.sessions) session.reopen = reopen;
 }
@@ -398,6 +469,15 @@ int main(int argc, char** argv) try {
     if (mode == "layout-stability") {
       FitsCurrentWorkArea(window, {201, 202, 203, 204, 205, 206, 207, 208, 209, 210});
       PresentationEventsStayFixed(window, geometry);
+      SameDpiMonitorMoves(window, geometry);
+      RejectedDpiKeepsPresentation(window, geometry);
+      SendMessageW(GetDlgItem(window, 208), BM_CLICK, 0, 0);
+      Wait([&] { return refreshes == 1 && IsWindowEnabled(action)
+          && Text(GetDlgItem(window, 203)).find(L"Only the listed running sessions") != std::wstring::npos; },
+          "session preview did not recover through Refresh after a rejected DPI transition");
+      Require(accepted == 0 && applies == 0 && starts == 0,
+          "presentation recovery started a session operation");
+      Unshifted(window, geometry, "Refresh after rejected DPI");
       FixedHeaderGestures(window, geometry);
     }
     Capture(window);

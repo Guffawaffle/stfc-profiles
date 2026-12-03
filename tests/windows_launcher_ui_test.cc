@@ -193,6 +193,77 @@ void PresentationEventsStayFixed(HWND window, const Geometry& expected) {
     SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
   }
   Unshifted(window, expected);
+  WINDOWPOS unchanged{window, nullptr, 0, 0, 0, 0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE};
+  SendMessageW(window, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&unchanged));
+  Unshifted(window, expected);
+}
+void RejectedDpiKeepsPresentation(HWND window, const Geometry& expected) {
+  std::map<HWND, HFONT> fonts;
+  for (const auto& [control, rect] : expected.controls) {
+    const auto font = reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0));
+    if (font) fonts.emplace(control, font);
+  }
+  Require(!fonts.empty(), "picker fixture did not expose native fonts");
+  {
+    struct DpiScope {
+      DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+    } dpi_scope;
+    RECT suggested{}; Require(GetWindowRect(window, &suggested), "rejected-DPI bounds unavailable");
+    SendMessageW(window, WM_DPICHANGED, MAKEWPARAM(60000, 60000), reinterpret_cast<LPARAM>(&suggested));
+  }
+  Unshifted(window, expected);
+  for (const auto& [control, font] : fonts) {
+    LOGFONTW description{};
+    Require(reinterpret_cast<HFONT>(SendMessageW(control, WM_GETFONT, 0, 0)) == font
+        && GetObjectW(font, sizeof(description), &description) == sizeof(description),
+        "rejected picker DPI transition replaced or invalidated a live control font");
+  }
+  Require(Text(GetDlgItem(window, 107)).find(L"display scale") != std::wstring::npos,
+      "rejected picker DPI transition did not explain the unsupported display scale");
+}
+void SameDpiMonitorMoves(HWND window, const Geometry& expected) {
+  {
+    struct DpiScope {
+      DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+    } dpi_scope;
+    std::vector<HMONITOR> monitors;
+    Require(EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR monitor, HDC, LPRECT, LPARAM value) -> BOOL {
+      reinterpret_cast<std::vector<HMONITOR>*>(value)->push_back(monitor); return TRUE;
+    }, reinterpret_cast<LPARAM>(&monitors)), "fixture monitor inventory unavailable");
+    const auto initial_monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    const auto dpi = GetDpiForWindow(window);
+    RECT original{}; Require(GetWindowRect(window, &original), "fixture restore bounds unavailable");
+    int checked = 0;
+    for (const auto monitor : monitors) {
+      if (monitor == initial_monitor) continue;
+      MONITORINFO info{sizeof(info)};
+      Require(GetMonitorInfoW(monitor, &info), "fixture target work area unavailable");
+      const auto probe = CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
+          info.rcWork.left + 4, info.rcWork.top + 4, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+      Require(probe != nullptr, "fixture monitor DPI probe could not be created");
+      const auto target_dpi = GetDpiForWindow(probe); DestroyWindow(probe);
+      if (target_dpi != dpi) continue;
+      Require(SetWindowPos(window, nullptr, info.rcWork.left + 8, info.rcWork.top + 8, 0, 0,
+          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE), "fixture monitor move failed");
+      Require(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) == monitor,
+          "fixture did not reach the intended same-DPI monitor");
+      FitsCurrentWorkArea(window, {101, 102, 103, 104, 105, 106, 107, 110, 112});
+      const auto moved = Bounds(window);
+      WINDOWPOS unchanged{window, nullptr, 0, 0, 0, 0,
+          SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE};
+      SendMessageW(window, WM_WINDOWPOSCHANGED, 0, reinterpret_cast<LPARAM>(&unchanged));
+      Unshifted(window, moved);
+      ++checked;
+    }
+    Require(SetWindowPos(window, nullptr, original.left, original.top,
+        original.right - original.left, original.bottom - original.top, SWP_NOZORDER | SWP_NOACTIVATE),
+        "fixture monitor restore failed");
+    std::cout << "Picker same-DPI monitor moves checked: " << checked << '\n';
+  }
+  Unshifted(window, expected);
 }
 HWND FixtureWindow() {
   for (auto window = GetTopWindow(nullptr); window; window = GetNextWindow(window, GW_HWNDNEXT)) {
@@ -302,6 +373,14 @@ int main() try {
       Unshifted(window, geometry);
       FitsCurrentWorkArea(window, {101, 102, 103, 104, 105, 106, 107, 110, 112});
       PresentationEventsStayFixed(window, geometry);
+      SameDpiMonitorMoves(window, geometry);
+      RejectedDpiKeepsPresentation(window, geometry);
+      const auto previous_requests = requests.load();
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([&] { return requests > previous_requests && IsWindowEnabled(refresh)
+          && Text(GetDlgItem(window, 107)).find(L"existing Windows login") != std::wstring::npos; },
+          "picker did not recover through ordinary Refresh after a rejected DPI transition");
+      Unshifted(window, geometry);
       Require(IsWindowEnabled(play) && SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0,
           "ordinary launch was not the initial explicit row");
       for (int id = 101; id != 107; ++id)

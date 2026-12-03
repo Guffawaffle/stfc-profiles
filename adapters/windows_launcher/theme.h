@@ -36,6 +36,7 @@ class Theme {
   HFONT body_ = nullptr, small_ = nullptr, strong_ = nullptr, title_ = nullptr;
   HBRUSH background_brush_ = nullptr, surface_brush_ = nullptr, field_brush_ = nullptr;
   bool high_contrast_ = false;
+  RECT fitted_work_area_{};
   static constexpr auto surface_property = L"STFCProfiles.Surface";
   static constexpr auto muted_property = L"STFCProfiles.Muted";
   static constexpr auto error_property = L"STFCProfiles.Error";
@@ -330,13 +331,19 @@ public:
       throw std::runtime_error("The display work area could not be inspected.");
     return monitor.rcWork;
   }
-  ClientSize AvailableClient(HWND window) const {
+  bool WorkAreaChanged(HWND window) const {
+    const auto work=WorkArea(window);
+    return work.left!=fitted_work_area_.left || work.top!=fitted_work_area_.top
+        || work.right!=fitted_work_area_.right || work.bottom!=fitted_work_area_.bottom;
+  }
+  ClientSize AvailableClient(HWND window, UINT scale, RECT work) const {
     RECT frame{};
     AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(window,GWL_STYLE)),FALSE,
-        static_cast<DWORD>(GetWindowLongPtrW(window,GWL_EXSTYLE)),dpi);
-    return AvailableForWorkArea(WorkArea(window),dpi,frame.right-frame.left,frame.bottom-frame.top);
+        static_cast<DWORD>(GetWindowLongPtrW(window,GWL_EXSTYLE)),scale);
+    return AvailableForWorkArea(work,scale,frame.right-frame.left,frame.bottom-frame.top);
   }
-  void SizeWindow(HWND window, int width, int height) const {
+  ClientSize AvailableClient(HWND window) const { return AvailableClient(window,dpi,WorkArea(window)); }
+  void SizeWindow(HWND window, int width, int height) {
     const auto available=AvailableClient(window); RequireUsableClient(available);
     width=std::min(width,available.width);height=std::min(height,available.height);
     auto rect = Rect({0, 0, width, height});
@@ -347,6 +354,9 @@ public:
     const int outer_height=std::min(rect.bottom-rect.top,work.bottom-work.top);
     const int left=std::clamp(current.left,work.left,work.right-outer_width);
     const int top=std::clamp(current.top,work.top,work.bottom-outer_height);
+    // Set before SetWindowPos: its synchronous position notification must not
+    // recursively refit an already selected work area.
+    fitted_work_area_=work;
     SetWindowPos(window, nullptr, left, top, outer_width, outer_height, SWP_NOZORDER | SWP_NOACTIVATE);
   }
   void SetFont(HWND control, Font font) const {
@@ -486,7 +496,14 @@ public:
     }
   }
   void DpiChanged(HWND window, WPARAM wparam, LPARAM lparam) {
-    Attach(window, LOWORD(wparam)); const auto& rect = *reinterpret_cast<const RECT*>(lparam);
+    const auto& rect = *reinterpret_cast<const RECT*>(lparam);
+    MONITORINFO monitor{sizeof(monitor)};
+    if (!GetMonitorInfoW(MonitorFromRect(&rect,MONITOR_DEFAULTTONEAREST),&monitor))
+      throw std::runtime_error("The display work area could not be inspected.");
+    // Reject an unusable prospective presentation before deleting fonts still
+    // referenced by controls or accepting the suggested window rectangle.
+    RequireUsableClient(AvailableClient(window,LOWORD(wparam),monitor.rcWork));
+    Attach(window, LOWORD(wparam));
     SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
                  SWP_NOZORDER | SWP_NOACTIVATE);
   }

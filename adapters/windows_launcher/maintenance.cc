@@ -370,11 +370,16 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
       return 0;
     }
     if (state && (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED)) {
+      windows_ui::RequireUsableClient(state->theme.AvailableClient(window,GetDpiForWindow(window),state->theme.WorkArea(window)));
       state->theme.Attach(window);
       FitLayout(window,*state);
       Layout(window, *state);
       RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
       return 0;
+    }
+    if (state && message == WM_WINDOWPOSCHANGED && GetDlgItem(window,confirm)
+        && GetDpiForWindow(window)==state->theme.dpi && state->theme.WorkAreaChanged(window)) {
+      FitLayout(window,*state);Layout(window,*state);InvalidateRect(window,nullptr,TRUE);
     }
     if (state && message == DM_GETDEFID) return MAKELRESULT(confirm, DC_HASDEFID);
     if (state && message == WM_NOTIFY) {

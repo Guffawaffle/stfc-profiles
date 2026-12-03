@@ -82,8 +82,10 @@ The preferred client areas are 620 by 566 logical pixels for the picker and
 900 by 636 for maintenance. A compact layout fits smaller monitor work areas,
 including their taskbar and current DPI. The layout is chosen at creation and
 reconsidered only for monitor, DPI or system-setting changes. Content never
-chooses a layout. Work areas below 440 by 288 logical client pixels report an
-error before any session is closed. Fonts retain their normal readable sizes;
+chooses a layout. At creation, work areas below 440 by 288 logical client pixels
+report an error before any session is closed. Same-DPI monitor moves also refit; unchanged
+work-area position notifications do not. A rejected DPI transition leaves the
+existing control rectangles and font resources intact. Fonts retain their normal readable sizes;
 compact table and diagnostic viewports scroll instead of pushing actions away.
 Headers, cards, diagnostics, progress and footer controls keep their
 reserved rectangles through loading, empty data, selection, progress, errors,
