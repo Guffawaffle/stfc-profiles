@@ -71,6 +71,31 @@ ordinary installation admission does not infer authority from an environment
 variable. Producer bootstrap code reads that child input explicitly and passes
 it to `InstallationLease` and, for named sessions, `SessionLease`.
 
+## Windows presentation stability
+
+The picker and maintenance view share the Mac launcher's pale/navy surfaces,
+cyan primary action, system-font hierarchy and 24-pixel logical spacing.
+They follow the Windows application theme and retain native accessible controls.
+Producer-supplied artwork remains outside the shared component.
+
+The picker has a fixed 620 by 566 logical-pixel client area; maintenance uses
+900 by 636. Headers, cards, diagnostics, progress and footer controls keep their
+reserved rectangles through loading, empty data, selection, progress, errors,
+retry and completion. Alternate action labels never resize a button. Long text
+scrolls or truncates inside its existing slot. Table columns never auto-size;
+progress updates preserve selection and the top visible row.
+
+Only a deliberate monitor/DPI change rescales the logical layout. Status or
+content changes never resize or recenter a window. The initial native table
+header layout is finalized before inspection starts, including its font metrics.
+Readonly diagnostics support keyboard traversal and copying without trapping Tab.
+
+Native fixtures compare outer/client and descendant control rectangles, table
+columns and scroll/selection state across the operation's states, including 34
+mixed sessions and long Unicode names/errors. They also exercise real keyboard
+navigation and primary/cancel activation. These are disposable presentation
+fixtures, separate from game-session or signed-update qualification.
+
 ## Current validation boundary
 
 The Windows implementation has disposable native fixtures covering twelve

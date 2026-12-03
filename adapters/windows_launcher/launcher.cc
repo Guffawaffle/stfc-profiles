@@ -1,6 +1,7 @@
 // Native presentation only. Catalog, launch dispatch and status belong to the shared core.
 #include "stfc_profiles/windows_launcher.h"
 #include "stfc_profiles/catalog.h"
+#include "theme.h"
 #include <Windows.h>
 #include <shobjidl.h>
 #include <nlohmann/json.hpp>
@@ -15,7 +16,9 @@ namespace stfc::profiles {
 namespace {
 using Json = nlohmann::json;
 constexpr UINT completed = WM_APP + 41;
-enum Control { profiles = 101, name, play, create, rename, refresh, status };
+enum Control { profiles = 101, name, play, create, rename, refresh, status,
+               profiles_label, name_label, progress, status_label, installation };
+using windows_ui::Font;
 std::wstring Wide(std::string_view value) {
   if (value.empty()) return {};
   const auto size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), nullptr, 0);
@@ -42,6 +45,8 @@ Json Call(Json request) {
   return result;
 }
 struct Window {
+  windows_ui::Theme theme;
+  WindowsLauncherAppearance appearance;
   std::filesystem::path game;
   std::function<std::unique_ptr<LauncherAdmission>()> admit;
   Json entries = Json::array(), reply;
@@ -49,7 +54,24 @@ struct Window {
   std::thread worker;
   bool busy = false;
 };
-void Text(HWND window, const std::wstring& text) { SetDlgItemTextW(window, status, text.c_str()); }
+void Layout(HWND window, Window& state) {
+  const auto place = [&](int id, windows_ui::Box box, Font font = Font::Body) { state.theme.Place(GetDlgItem(window, id), box, font); };
+  place(profiles_label, {44, 138, 532, 18}, Font::Small);
+  place(profiles, {44, 164, 532, 250});
+  SendDlgItemMessageW(window, profiles, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), state.theme.Px(32));
+  SendDlgItemMessageW(window, profiles, CB_SETITEMHEIGHT, 0, state.theme.Px(32));
+  place(name_label, {44, 222, 280, 18}, Font::Small);
+  place(name, {56, 256, 256, 22});
+  place(create, {336, 246, 112, 42}, Font::Strong); place(rename, {460, 246, 116, 42}, Font::Strong);
+  place(status_label, {44, 348, 532, 16}, Font::Small); place(status, {44, 370, 532, 56});
+  place(progress, {24, 456, 572, 4});
+  place(refresh, {24, 494, 112, 40}, Font::Strong); place(play, {364, 490, 232, 48}, Font::Strong);
+  place(installation, {24, 542, 572, 16}, Font::Small);
+}
+void Text(HWND window, const std::wstring& text) {
+  SetDlgItemTextW(window, status, text.c_str());
+  ShowScrollBar(GetDlgItem(window, status), SB_VERT, TRUE);
+}
 void Enable(HWND window, bool enabled) {
   for (const int id : {profiles, name, play, create, rename, refresh}) EnableWindow(GetDlgItem(window, id), enabled);
 }
@@ -60,6 +82,7 @@ void Select(HWND window, Window& state) {
   state.selection = entry.at("id").get<std::string>();
   SetDlgItemTextW(window, name, Wide(entry.at("name").get<std::string>()).c_str());
   const auto activity = entry.value("activity", std::string{"unavailable"});
+  state.theme.Error(GetDlgItem(window, status), false);
   EnableWindow(GetDlgItem(window, play), activity == "stopped" || activity == "ordinary");
   Text(window, entry.at("kind") == "windows-user"
       ? L"Uses your existing Windows login and normal game settings."
@@ -85,13 +108,19 @@ void Populate(HWND window, Window& state) {
   if (!state.entries.empty()) {
     SendDlgItemMessageW(window, profiles, CB_SETCURSEL, selected, 0);
     Select(window, state);
-  } else EnableWindow(GetDlgItem(window, play), FALSE);
+  } else {
+    state.selection.clear(); SetDlgItemTextW(window, name, L"");
+    EnableWindow(GetDlgItem(window, play), FALSE); EnableWindow(GetDlgItem(window, rename), FALSE);
+    Text(window, L"No saved profiles are available. Enter a name to create one, or refresh to check again.");
+  }
   if (!state.reply.at("issues").empty()) Text(window, L"Some profiles need attention. Their catalog or session data could not be verified.");
 }
 void Begin(HWND window, Window& state, Json request) {
   if (state.busy) return;
   if (state.worker.joinable()) state.worker.join();
   state.busy = true; state.error.clear(); state.completed_selection.clear();
+  state.theme.Error(GetDlgItem(window, status), false);
+  SendDlgItemMessageW(window, progress, PBM_SETMARQUEE, TRUE, 40);
   Enable(window, false);
   Text(window, request.at("operation") == "launcher-launch" ? L"Starting game and checking the selected profile…" : L"Loading profiles…");
   try {
@@ -125,11 +154,35 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
   }
   try {
+    if (state) {
+      if (const auto color = state->theme.Colors(message, wparam, lparam)) return color;
+      if (message == WM_PAINT) {
+        state->theme.Paint(window, {{24,120,572,196}, {24,332,572,112}}, 476, state->appearance,
+            L"Profiles", L"Choose your login. Keep each setup separate.", L"QUICK LAUNCH", {{44,246,280,42}});
+        return 0;
+      }
+      if (message == WM_ERASEBKGND) return 1;
+      if (message == WM_DRAWITEM) {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lparam);
+        if (state->theme.DrawButton(item, play) || state->theme.DrawCombo(item, state->busy ? L"Loading profiles…" : L"Choose a profile")) return TRUE;
+      }
+      if (message == WM_MEASUREITEM && wparam == profiles) {
+        reinterpret_cast<MEASUREITEMSTRUCT*>(lparam)->itemHeight = state->theme.Px(32); return TRUE;
+      }
+      if (message == DM_GETDEFID) return MAKELRESULT(play, DC_HASDEFID);
+      if (message == WM_DPICHANGED) { state->theme.DpiChanged(window, wparam, lparam); Layout(window, *state); return 0; }
+      if (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED) {
+        state->theme.Attach(window); Layout(window, *state); InvalidateRect(window, nullptr, TRUE); return 0;
+      }
+      if (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL) { SendMessageW(window, WM_CLOSE, 0, 0); return 0; }
+    }
     if (state && message == completed) {
       state->worker.join(); state->busy = false; Enable(window, true);
+      SendDlgItemMessageW(window, progress, PBM_SETMARQUEE, FALSE, 0);
       if (!state->completed_selection.empty()) state->selection = std::move(state->completed_selection);
       if (state->error.empty()) Populate(window, *state);
       else {
+        state->theme.Error(GetDlgItem(window, status), true);
         EnableWindow(GetDlgItem(window, play), FALSE);
         Text(window, Wide(state->error));
       }
@@ -152,7 +205,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     }
     if (state && message == WM_CLOSE && state->busy) { Text(window, L"Please wait for this operation to finish before closing."); return 0; }
     if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
-  } catch (const std::exception& error) { Text(window, Wide(error.what())); }
+  } catch (const std::exception& error) { if (state) state->theme.Error(GetDlgItem(window, status), true); Text(window, Wide(error.what())); }
   catch (...) { Text(window, L"The profile window could not complete the operation."); }
   return DefWindowProcW(window, message, wparam, lparam);
 }
@@ -161,7 +214,9 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
     std::function<std::unique_ptr<LauncherAdmission>()> admit_launch,
     const WindowsLauncherAppearance& appearance) {
   if (!game_directory.is_absolute() || !admit_launch) throw std::invalid_argument("The launcher requires an explicit installation and runtime admission.");
-  Window state; state.game = game_directory; state.admit = std::move(admit_launch);
+  windows_ui::ThreadDpiScope dpi_scope;
+  INITCOMMONCONTROLSEX common{sizeof(common), ICC_PROGRESS_CLASS}; InitCommonControlsEx(&common);
+  Window state; state.game = game_directory; state.admit = std::move(admit_launch); state.appearance = appearance;
   if (!appearance.app_user_model_id.empty())
     (void)SetCurrentProcessExplicitAppUserModelID(appearance.app_user_model_id.c_str());
   auto icon = [&](int width, int height) -> HICON {
@@ -180,25 +235,29 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
       WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT, 640, 390,
       nullptr, nullptr, type.hInstance, &state);
   if (!window) throw std::runtime_error("The profile window could not open.");
+  state.theme.Attach(window); state.theme.SizeWindow(window, 620, 566);
   if (large_icon) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large_icon));
   if (small_icon) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
-  auto control = [&](const wchar_t* kind, const wchar_t* text, int id, DWORD style, int x, int y, int width, int height) {
-    const auto child = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | style, x, y, width, height,
-        window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), type.hInstance, nullptr);
-    if (!child) throw std::runtime_error("A profile window control could not be created.");
-    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-    return child;
-  };
   try {
-    control(L"STATIC", game_directory.c_str(), 0, SS_PATHELLIPSIS, 20, 18, 590, 24);
-    control(L"STATIC", L"Choose a saved setup", 0, 0, 20, 52, 590, 20);
-    control(L"COMBOBOX", L"", profiles, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 20, 78, 590, 160);
-    control(L"EDIT", L"", name, WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 20, 122, 290, 26);
-    control(L"BUTTON", L"New profile", create, WS_TABSTOP, 322, 120, 138, 30);
-    control(L"BUTTON", L"Rename", rename, WS_TABSTOP, 472, 120, 138, 30);
-    control(L"STATIC", L"Loading profiles…", status, 0, 20, 170, 590, 100);
-    control(L"BUTTON", L"Refresh", refresh, WS_TABSTOP, 322, 298, 138, 32);
-    control(L"BUTTON", L"Play", play, BS_DEFPUSHBUTTON | WS_TABSTOP, 472, 298, 138, 32);
+    const auto control = [&](const wchar_t* kind, const wchar_t* text, int id, DWORD style,
+                             Font font = Font::Body, bool card = true) {
+      return state.theme.Control(window, kind, text, id, style, {0,0,1,1}, font, card);
+    };
+    state.theme.Muted(control(L"STATIC", L"LAUNCH PROFILE", profiles_label, 0, Font::Small));
+    control(L"COMBOBOX", L"", profiles, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP);
+    state.theme.Muted(control(L"STATIC", L"Profile name", name_label, 0, Font::Small));
+    state.theme.FieldControl(control(L"EDIT", L"", name, ES_AUTOHSCROLL | WS_TABSTOP));
+    control(L"BUTTON", L"New profile", create, BS_OWNERDRAW | WS_TABSTOP);
+    control(L"BUTTON", L"Rename", rename, BS_OWNERDRAW | WS_TABSTOP);
+    state.theme.Muted(control(L"STATIC", L"SESSION DETAILS", status_label, 0, Font::Small));
+    control(L"EDIT", L"Loading profiles…", status, ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
+    const auto rail = control(PROGRESS_CLASSW, L"", progress, PBS_MARQUEE, Font::Body, false);
+    SetWindowTheme(rail, L"", L""); SendMessageW(rail, PBM_SETBARCOLOR, 0, state.theme.accent);
+    SendMessageW(rail, PBM_SETBKCOLOR, 0, state.theme.field);
+    control(L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP);
+    control(L"BUTTON", L"Play", play, BS_OWNERDRAW | WS_TABSTOP);
+    state.theme.Muted(control(L"EDIT", game_directory.c_str(), installation, ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, Font::Small));
+    Layout(window, state);
     ShowWindow(window, SW_SHOWNORMAL);
     Begin(window, state, {{"operation", "launcher-state"}});
     MSG message{};

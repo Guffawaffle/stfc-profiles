@@ -1,0 +1,283 @@
+// Exercise the production picker with a disposable catalog sink. No real
+// catalog, game process, preferences, or installation contents are accessed.
+#include "stfc_profiles/windows_launcher.h"
+#include "stfc_profiles/catalog.h"
+#include <Windows.h>
+#include <gdiplus.h>
+#include <nlohmann/json.hpp>
+#include <atomic>
+#include <future>
+#include <iostream>
+#include <map>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+
+namespace {
+using Json = nlohmann::json;
+using namespace std::chrono_literals;
+constexpr char ordinary_id[] = "11111111111111111111111111111111";
+constexpr char stopped_id[] = "22222222222222222222222222222222";
+constexpr char running_id[] = "33333333333333333333333333333333";
+std::atomic<DWORD> ui_thread = 0;
+std::atomic_int requests = 0, admissions = 0, launches = 0, reply_mode = 0;
+std::atomic_bool inspecting = false, allow_inspection = false, launched = false;
+std::atomic_bool pause_refresh = false, refresh_waiting = false, allow_refresh = false;
+void Require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
+template<class Predicate> void Wait(Predicate&& predicate, const char* message = "picker fixture timed out") {
+  for (int attempt = 0; attempt != 400; ++attempt) {
+    if (predicate()) return;
+    std::this_thread::sleep_for(20ms);
+  }
+  throw std::runtime_error(message);
+}
+std::string LongName() {
+  std::string name; for (int i = 0; i != 40; ++i) name += "\xe6\x98\x9f";
+  return name;
+}
+std::string LongError() {
+  std::string error = "Long picker diagnostic: ";
+  for (int i = 0; i != 36; ++i) error += "Keep the profile data and retry loading. Unicode \xe6\x98\x9f stays readable. ";
+  return error;
+}
+std::wstring Text(HWND control) {
+  std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(control)) + 1, L'\0');
+  text.resize(GetWindowTextW(control, text.data(), static_cast<int>(text.size())));
+  return text;
+}
+void Capture(HWND window) {
+  wchar_t path[32768]{};
+  const auto length = GetEnvironmentVariableW(L"STFC_UI_FIXTURE_CAPTURE", path, 32768);
+  if (!length) return;
+  Require(length < 32768, "fixture capture path is too long");
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  } dpi;
+  Gdiplus::GdiplusStartupInput input;
+  ULONG_PTR token = 0;
+  Require(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok, "fixture capture could not initialize");
+  struct Shutdown { ULONG_PTR token; ~Shutdown() { Gdiplus::GdiplusShutdown(token); } } shutdown{token};
+  struct Surface {
+    HWND window; HDC screen = nullptr, memory = nullptr; HBITMAP bitmap = nullptr; HGDIOBJ previous = nullptr;
+    ~Surface() {
+      if (memory && previous) SelectObject(memory, previous);
+      if (bitmap) DeleteObject(bitmap);
+      if (memory) DeleteDC(memory);
+      if (screen) ReleaseDC(window, screen);
+    }
+  } surface{window};
+  RECT rect{}; Require(GetWindowRect(window, &rect), "fixture capture bounds unavailable");
+  surface.screen = GetDC(window); surface.memory = CreateCompatibleDC(surface.screen);
+  surface.bitmap = CreateCompatibleBitmap(surface.screen, rect.right - rect.left, rect.bottom - rect.top);
+  Require(surface.screen && surface.memory && surface.bitmap, "fixture capture allocation failed");
+  surface.previous = SelectObject(surface.memory, surface.bitmap);
+  Require(PrintWindow(window, surface.memory, 0), "fixture capture could not render the window");
+  SelectObject(surface.memory, surface.previous); surface.previous = nullptr;
+  UINT count = 0, bytes = 0; Gdiplus::GetImageEncodersSize(&count, &bytes);
+  std::vector<BYTE> codecs(bytes);
+  Require(bytes && Gdiplus::GetImageEncoders(count, bytes, reinterpret_cast<Gdiplus::ImageCodecInfo*>(codecs.data())) == Gdiplus::Ok,
+      "fixture capture encoder unavailable");
+  for (UINT index = 0; index != count; ++index) {
+    const auto& codec = reinterpret_cast<Gdiplus::ImageCodecInfo*>(codecs.data())[index];
+    if (std::wstring_view(codec.MimeType) != L"image/png") continue;
+    Gdiplus::Bitmap image(surface.bitmap, nullptr);
+    Require(image.Save(path, &codec.Clsid, nullptr) == Gdiplus::Ok, "fixture capture could not save PNG");
+    return;
+  }
+  throw std::runtime_error("fixture PNG encoder unavailable");
+}
+HWND Focused() {
+  GUITHREADINFO info{sizeof(info)};
+  Require(GetGUIThreadInfo(ui_thread.load(), &info), "fixture focus state unavailable");
+  return info.hwndFocus;
+}
+void Focus(HWND control) {
+  const auto caller = GetCurrentThreadId(), target = ui_thread.load();
+  Require(AttachThreadInput(caller, target, TRUE), "fixture could not attach its own UI input queue");
+  SetFocus(control);
+  const auto focused = GetFocus();
+  AttachThreadInput(caller, target, FALSE);
+  Require(focused == control, "fixture could not focus its own control");
+}
+void TabTo(HWND window, HWND target) {
+  for (int attempt = 0; attempt != 12; ++attempt) {
+    const auto current = Focused();
+    if (current == target) return;
+    Require(current != nullptr, "fixture lost keyboard focus");
+    const auto failure = "native Tab navigation did not change focus from control " + std::to_string(GetDlgCtrlID(current));
+    PostMessageW(current, WM_KEYDOWN, VK_TAB, 0);
+    Wait([&] { return Focused() != current; }, failure.c_str());
+  }
+  Require(Focused() == target, "native Tab navigation did not reach the primary action");
+}
+struct Geometry {
+  RECT outer{}, client{};
+  std::map<HWND, RECT> controls;
+};
+bool Equal(const RECT& a, const RECT& b) {
+  return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+Geometry Bounds(HWND window) {
+  Geometry geometry;
+  Require(GetWindowRect(window, &geometry.outer) && GetClientRect(window, &geometry.client),
+      "picker bounds were unavailable");
+  EnumChildWindows(window, [](HWND child, LPARAM value) -> BOOL {
+    auto& geometry = *reinterpret_cast<Geometry*>(value);
+    RECT rect{}; if (!GetWindowRect(child, &rect)) return FALSE;
+    geometry.controls.emplace(child, rect); return TRUE;
+  }, reinterpret_cast<LPARAM>(&geometry));
+  return geometry;
+}
+void Unshifted(HWND window, const Geometry& expected) {
+  const auto actual = Bounds(window);
+  Require(Equal(expected.outer, actual.outer) && Equal(expected.client, actual.client),
+      "picker state changed the window size or position");
+  Require(expected.controls.size() == actual.controls.size(), "picker state inserted or removed a layout control");
+  for (const int id : {103, 104, 105, 106})
+    Require((GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+        "picker button style changed during native dialog navigation or a state transition");
+  for (const auto& [control, rect] : expected.controls) {
+    const auto found = actual.controls.find(control);
+    if (found == actual.controls.end() || !Equal(rect, found->second)) {
+      wchar_t kind[80]{}; GetClassNameW(control, kind, 80);
+      std::wcerr << L"Moved picker control " << GetDlgCtrlID(control) << L" (" << kind << L"): "
+          << rect.left << L"," << rect.top << L"," << rect.right << L"," << rect.bottom;
+      if (found != actual.controls.end()) std::wcerr << L" -> " << found->second.left << L"," << found->second.top
+          << L"," << found->second.right << L"," << found->second.bottom;
+      std::wcerr << L'\n';
+      throw std::runtime_error("picker state moved or resized a control");
+    }
+  }
+}
+HWND FixtureWindow() {
+  for (auto window = GetTopWindow(nullptr); window; window = GetNextWindow(window, GW_HWNDNEXT)) {
+    DWORD process = 0; GetWindowThreadProcessId(window, &process);
+    wchar_t name[80]{}; GetClassNameW(window, name, 80);
+    if (process == GetCurrentProcessId() && std::wstring_view(name) == L"STFCProfilesLauncherV1") return window;
+  }
+  return nullptr;
+}
+void Select(HWND window, int index) {
+  const auto combo = GetDlgItem(window, 101);
+  Require(SendMessageW(combo, CB_SETCURSEL, index, 0) != CB_ERR, "fixture profile row was not selectable");
+  SendMessageW(window, WM_COMMAND, MAKEWPARAM(101, CBN_SELCHANGE), reinterpret_cast<LPARAM>(combo));
+}
+Json Entry(const char* id, std::string name, const char* kind, const char* activity) {
+  return {{"id", id}, {"name", std::move(name)}, {"kind", kind}, {"activity", activity}, {"revision", "fixture"}};
+}
+struct Admission final : stfc::profiles::LauncherAdmission {};
+} // namespace
+
+namespace stfc::profiles {
+std::string ExecuteCatalogRequest(std::string_view request) {
+  Require(GetCurrentThreadId() != ui_thread.load(), "catalog work ran on the UI thread");
+  const auto parsed = Json::parse(request);
+  Require(parsed.at("apiVersion") == 2, "picker changed catalog protocol");
+  const auto operation = parsed.at("operation").get<std::string>();
+  ++requests;
+  if (operation == "launcher-launch") {
+    Require(parsed.at("id") == stopped_id && parsed.at("gameDirectory") == "C:/fixture/game",
+        "picker did not retain the explicit selected profile and installation");
+    ++launches; launched = true;
+    return Json{{"ok", true}, {"profile", {{"id", stopped_id}}}, {"processId", 2026}, {"readiness", "ready"}}.dump();
+  }
+  Require(operation == "launcher-state", "fixture received an unexpected mutation");
+  if (!inspecting.exchange(true)) Wait([] { return allow_inspection.load(); });
+  if (pause_refresh.exchange(false)) {
+    refresh_waiting = true; Wait([] { return allow_refresh.load(); });
+  }
+  if (reply_mode == 1) return Json{{"ok", false}, {"error", {{"message", LongError()}}}}.dump();
+  Json profiles = Json::array();
+  if (reply_mode != 2) {
+    profiles.push_back(Entry(ordinary_id, "Default", "windows-user", "ordinary"));
+    profiles.push_back(Entry(stopped_id, LongName(), "isolated", launched ? "running" : "stopped"));
+    profiles.push_back(Entry(running_id, "Already running", "isolated", "running"));
+  }
+  return Json{{"ok", true}, {"profiles", profiles}, {"issues", Json::array()}}.dump();
+}
+} // namespace stfc::profiles
+
+int main() try {
+  ui_thread = GetCurrentThreadId();
+  auto controller = std::async(std::launch::async, [] {
+    HWND window = nullptr;
+    try {
+      Wait([&] { window = FixtureWindow(); return window && GetDlgItem(window, 107) && inspecting.load(); });
+      const auto geometry = Bounds(window);
+      Require(!(GetWindowLongPtrW(window, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)),
+          "picker window can resize independently of its fixed layout");
+      const auto combo = GetDlgItem(window, 101), play = GetDlgItem(window, 103), refresh = GetDlgItem(window, 106);
+      Require(!IsWindowEnabled(play) && launches == 0 && admissions == 0, "loading admitted a launch");
+      allow_inspection = true;
+      Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
+      Unshifted(window, geometry);
+      Require(IsWindowEnabled(play) && SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0,
+          "ordinary launch was not the initial explicit row");
+      for (int id = 101; id != 107; ++id)
+        Require(GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & WS_TABSTOP, "interactive picker control is not keyboard reachable");
+      Require(GetNextDlgTabItem(window, nullptr, FALSE) != nullptr, "picker has no native keyboard traversal");
+      Select(window, 1);
+      Require(IsWindowEnabled(play) && Text(GetDlgItem(window, 102)).size() == 40,
+          "long Unicode profile selection was lost or truncated");
+      Unshifted(window, geometry);
+      Capture(window);
+      Select(window, 2);
+      Require(!IsWindowEnabled(play), "running profile was launchable");
+      Unshifted(window, geometry);
+      Select(window, 1);
+      Require((GetWindowLongPtrW(play, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+          "primary action did not use its accessible native owner-drawn button");
+      Focus(combo); TabTo(window, play);
+      Require((GetWindowLongPtrW(play, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+          "native Tab navigation converted the owner-drawn primary button style");
+      PostMessageW(play, WM_KEYDOWN, VK_RETURN, 0);
+      Wait([&] { return IsWindowEnabled(refresh) && launches == 1 && !IsWindowEnabled(play); },
+          "native Enter did not activate the selected primary action");
+      Require(admissions == 1, "launch admission did not stay explicit");
+      Unshifted(window, geometry);
+      pause_refresh = true;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([] { return refresh_waiting.load(); });
+      Require(!IsWindowEnabled(play), "refresh loading admitted a launch");
+      Unshifted(window, geometry);
+      allow_refresh = true;
+      Wait([&] { return IsWindowEnabled(refresh); });
+      Unshifted(window, geometry);
+      reply_mode = 1;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(refresh) && Text(GetDlgItem(window, 107)).find(L"Long picker diagnostic") != std::wstring::npos; });
+      Require(!IsWindowEnabled(play) && Text(GetDlgItem(window, 107)).size() > 1000,
+          "long picker failure was not retained for reading");
+      const auto status_style = GetWindowLongPtrW(GetDlgItem(window, 107), GWL_STYLE);
+      Require((status_style & ES_READONLY) && (status_style & ES_MULTILINE) && (status_style & WS_VSCROLL),
+          "long diagnostic is not in a fixed scrollable read-only multiline control");
+      Unshifted(window, geometry);
+      reply_mode = 2;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 0; });
+      Require(!IsWindowEnabled(play), "empty catalog was launchable");
+      Unshifted(window, geometry);
+      reply_mode = 0;
+      SendMessageW(refresh, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
+      Unshifted(window, geometry);
+      Require(launches == 1 && admissions == 1, "inspection or selection launched another game");
+      PostMessageW(window, WM_CLOSE, 0, 0);
+    } catch (...) {
+      allow_inspection = true; allow_refresh = true;
+      if (window && IsWindow(window)) {
+        try { Wait([&] { return !IsWindow(window) || IsWindowEnabled(GetDlgItem(window, 106)); }); } catch (...) {}
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      }
+      throw;
+    }
+  });
+  stfc::profiles::ShowWindowsLauncher(L"C:/fixture/game", [] {
+    Require(GetCurrentThreadId() != ui_thread.load(), "admission ran on the UI thread");
+    ++admissions; return std::make_unique<Admission>();
+  });
+  controller.get();
+  std::cout << "Native picker geometry passed: loading, ordinary, Unicode, running, launch, refresh, long error, empty and recovery\n";
+  return 0;
+} catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

@@ -3,12 +3,16 @@
 #include "stfc_profiles/windows_maintenance.h"
 #include "stfc_profiles/catalog.h"
 #include <Windows.h>
+#include <gdiplus.h>
 #include <commctrl.h>
 #include <atomic>
+#include <array>
 #include <future>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace {
 using namespace stfc::profiles;
@@ -16,19 +20,153 @@ using namespace std::chrono_literals;
 std::atomic_int accepted = 0, applies = 0, finalized = 0, starts = 0, retries = 0, reservations = 0;
 std::atomic_int releases = 0;
 std::atomic<DWORD> ui_thread = 0;
+std::atomic_bool inspected = false, allow_inspection = false;
+std::atomic_bool progress_waiting = false, allow_progress = false;
 std::string fixture_mode;
 void Require(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 void Worker() { Require(GetCurrentThreadId() != ui_thread.load(), "operation ran on UI thread"); }
-template<class Predicate> void Wait(Predicate&& predicate) {
+template<class Predicate> void Wait(Predicate&& predicate, const char* message = "native view fixture timed out") {
   for (int attempt = 0; attempt != 400; ++attempt) {
     if (predicate()) return;
     std::this_thread::sleep_for(20ms);
   }
-  throw std::runtime_error("native view fixture timed out");
+  throw std::runtime_error(message);
 }
 std::wstring Text(HWND control) {
-  std::wstring text(2048, L'\0');
+  std::wstring text(static_cast<std::size_t>(GetWindowTextLengthW(control)) + 1, L'\0');
   text.resize(GetWindowTextW(control, text.data(), static_cast<int>(text.size())));
+  return text;
+}
+void Capture(HWND window) {
+  wchar_t path[32768]{};
+  const auto length = GetEnvironmentVariableW(L"STFC_UI_FIXTURE_CAPTURE", path, 32768);
+  if (!length) return;
+  Require(length < 32768, "fixture capture path is too long");
+  struct DpiScope {
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~DpiScope() { if (previous) SetThreadDpiAwarenessContext(previous); }
+  } dpi;
+  Gdiplus::GdiplusStartupInput input;
+  ULONG_PTR token = 0;
+  Require(Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok, "fixture capture could not initialize");
+  struct Shutdown { ULONG_PTR token; ~Shutdown() { Gdiplus::GdiplusShutdown(token); } } shutdown{token};
+  struct Surface {
+    HWND window; HDC screen = nullptr, memory = nullptr; HBITMAP bitmap = nullptr; HGDIOBJ previous = nullptr;
+    ~Surface() {
+      if (memory && previous) SelectObject(memory, previous);
+      if (bitmap) DeleteObject(bitmap);
+      if (memory) DeleteDC(memory);
+      if (screen) ReleaseDC(window, screen);
+    }
+  } surface{window};
+  RECT rect{}; Require(GetWindowRect(window, &rect), "fixture capture bounds unavailable");
+  surface.screen = GetDC(window); surface.memory = CreateCompatibleDC(surface.screen);
+  surface.bitmap = CreateCompatibleBitmap(surface.screen, rect.right - rect.left, rect.bottom - rect.top);
+  Require(surface.screen && surface.memory && surface.bitmap, "fixture capture allocation failed");
+  surface.previous = SelectObject(surface.memory, surface.bitmap);
+  Require(PrintWindow(window, surface.memory, 0), "fixture capture could not render the window");
+  SelectObject(surface.memory, surface.previous); surface.previous = nullptr;
+  UINT count = 0, bytes = 0; Gdiplus::GetImageEncodersSize(&count, &bytes);
+  std::vector<BYTE> codecs(bytes);
+  Require(bytes && Gdiplus::GetImageEncoders(count, bytes, reinterpret_cast<Gdiplus::ImageCodecInfo*>(codecs.data())) == Gdiplus::Ok,
+      "fixture capture encoder unavailable");
+  for (UINT index = 0; index != count; ++index) {
+    const auto& codec = reinterpret_cast<Gdiplus::ImageCodecInfo*>(codecs.data())[index];
+    if (std::wstring_view(codec.MimeType) != L"image/png") continue;
+    Gdiplus::Bitmap image(surface.bitmap, nullptr);
+    Require(image.Save(path, &codec.Clsid, nullptr) == Gdiplus::Ok, "fixture capture could not save PNG");
+    return;
+  }
+  throw std::runtime_error("fixture PNG encoder unavailable");
+}
+HWND Focused() {
+  GUITHREADINFO info{sizeof(info)};
+  Require(GetGUIThreadInfo(ui_thread.load(), &info), "fixture focus state unavailable");
+  return info.hwndFocus;
+}
+void Focus(HWND control) {
+  const auto caller = GetCurrentThreadId(), target = ui_thread.load();
+  Require(AttachThreadInput(caller, target, TRUE), "fixture could not attach its own UI input queue");
+  SetFocus(control);
+  const auto focused = GetFocus();
+  AttachThreadInput(caller, target, FALSE);
+  Require(focused == control, "fixture could not focus its own control");
+}
+void TabTo(HWND window, HWND target) {
+  for (int attempt = 0; attempt != 12; ++attempt) {
+    const auto current = Focused();
+    if (current == target) return;
+    Require(current != nullptr, "fixture lost keyboard focus");
+    const auto failure = "native Tab navigation did not change focus from control " + std::to_string(GetDlgCtrlID(current));
+    PostMessageW(current, WM_KEYDOWN, VK_TAB, 0);
+    Wait([&] { return Focused() != current; }, failure.c_str());
+  }
+  Require(Focused() == target, "native Tab navigation did not reach the primary action");
+}
+struct Geometry {
+  RECT outer{}, client{};
+  std::map<HWND, RECT> controls;
+  std::array<LRESULT, 5> columns{};
+};
+bool Equal(const RECT& a, const RECT& b) {
+  return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
+}
+Geometry Bounds(HWND window) {
+  Geometry geometry;
+  Require(GetWindowRect(window, &geometry.outer) && GetClientRect(window, &geometry.client),
+      "window bounds were unavailable");
+  EnumChildWindows(window, [](HWND child, LPARAM value) -> BOOL {
+    auto& geometry = *reinterpret_cast<Geometry*>(value);
+    RECT rect{}; if (!GetWindowRect(child, &rect)) return FALSE;
+    geometry.controls.emplace(child, rect); return TRUE;
+  }, reinterpret_cast<LPARAM>(&geometry));
+  for (int index = 0; index != 5; ++index)
+    geometry.columns[index] = SendMessageW(GetDlgItem(window, 201), LVM_GETCOLUMNWIDTH, index, 0);
+  return geometry;
+}
+void Unshifted(HWND window, const Geometry& expected) {
+  const auto actual = Bounds(window);
+  Require(Equal(expected.outer, actual.outer) && Equal(expected.client, actual.client),
+      "state changed the window size or position");
+  Require(expected.controls.size() == actual.controls.size(), "state inserted or removed a layout control");
+  for (const int id : {206, 207, 208})
+    Require((GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+        "session button style changed during native dialog navigation or a state transition");
+  Require(expected.columns == actual.columns, "state resized session columns to their contents");
+  for (const auto& [control, rect] : expected.controls) {
+    const auto found = actual.controls.find(control);
+    if (found == actual.controls.end() || !Equal(rect, found->second)) {
+      wchar_t kind[80]{}; GetClassNameW(control, kind, 80);
+      std::wcerr << L"Moved control " << GetDlgCtrlID(control) << L" (" << kind << L"): "
+          << rect.left << L"," << rect.top << L"," << rect.right << L"," << rect.bottom;
+      if (found != actual.controls.end()) std::wcerr << L" -> " << found->second.left << L"," << found->second.top
+          << L"," << found->second.right << L"," << found->second.bottom;
+      std::wcerr << L'\n';
+      throw std::runtime_error("state moved or resized a control");
+    }
+  }
+}
+void FixedHeaderGestures(HWND window, const Geometry& expected) {
+  const auto header = reinterpret_cast<HWND>(SendMessageW(GetDlgItem(window, 201), LVM_GETHEADER, 0, 0));
+  Require(header != nullptr, "session table header was unavailable");
+  RECT first{};
+  Require(SendMessageW(header, HDM_GETITEMRECT, 0, reinterpret_cast<LPARAM>(&first)),
+      "session table divider bounds were unavailable");
+  const auto divider = MAKELPARAM(first.right - 1, (first.top + first.bottom) / 2);
+  const auto dragged = MAKELPARAM(first.right + 80, (first.top + first.bottom) / 2);
+  SendMessageW(header, WM_MOUSEMOVE, 0, divider);
+  SendMessageW(header, WM_LBUTTONDOWN, MK_LBUTTON, divider);
+  SendMessageW(header, WM_MOUSEMOVE, MK_LBUTTON, dragged);
+  SendMessageW(header, WM_LBUTTONUP, 0, dragged);
+  Unshifted(window, expected);
+  SendMessageW(header, WM_MOUSEMOVE, 0, divider);
+  SendMessageW(header, WM_LBUTTONDBLCLK, MK_LBUTTON, divider);
+  SendMessageW(header, WM_LBUTTONUP, 0, divider);
+  Unshifted(window, expected);
+}
+std::string LongError() {
+  std::string text = "Long fixture error: ";
+  for (int i = 0; i != 36; ++i) text += "A long diagnostic with Unicode \xe6\x98\x9f and a supported recovery instruction. ";
   return text;
 }
 HWND FixtureWindow() {
@@ -50,11 +188,19 @@ struct MaintenanceCoordinator::Impl { MaintenancePlan plan; bool reserved = fals
 MaintenanceCoordinator::MaintenanceCoordinator(const std::filesystem::path&, const std::filesystem::path& game)
     : impl_(std::make_unique<Impl>()) {
   Worker(); impl_->plan.game_directory = game; impl_->plan.physical_identity = "fixture-installation";
-  for (std::uint32_t index = 0; index != 13; ++index) {
+  inspected = true; Wait([] { return allow_inspection.load(); });
+  const auto count = fixture_mode == "layout-stability" ? 34u : 13u;
+  for (std::uint32_t index = 0; index != count; ++index) {
     MaintenanceSession session; session.process_id = 100 + index; session.started = 1000 + index;
     session.executable = game / "prime.exe"; session.working_directory = game;
     session.label = index ? "Profile " + std::to_string(index) : "Ordinary login";
-    if (index) session.profile_id = std::string(31, '0') + "123456789abcd"[index - 1];
+    if (index) {
+      constexpr char hex[] = "0123456789abcdef";
+      session.profile_id = std::string(30, '0') + hex[index / 16] + hex[index % 16];
+    }
+    if (index == 1 && fixture_mode == "layout-stability") {
+      session.label.clear(); for (int i = 0; i != 40; ++i) session.label += "\xe6\x98\x9f";
+    }
     impl_->plan.sessions.push_back(std::move(session));
   }
 }
@@ -82,7 +228,12 @@ void MaintenanceCoordinator::Close(const MaintenanceProgress& report, const std:
     if (fixture_mode == "partial-close-failure" && session.process_id == 103) {
       session.phase = "close-failed"; throw std::runtime_error("Synthetic close timeout");
     }
-    session.phase = "stopped"; if (report) report(impl_->plan);
+    session.phase = "stopped";
+    if (fixture_mode == "layout-stability" && session.process_id == 100) impl_->plan.message = LongError();
+    if (report) report(impl_->plan);
+    if (fixture_mode == "layout-stability" && session.process_id == 100) {
+      progress_waiting = true; Wait([] { return allow_progress.load(); });
+    }
   }
 }
 void MaintenanceCoordinator::WithStoppedInstallation(const std::function<void(const InstallationLease&)>& action,
@@ -118,9 +269,11 @@ int main(int argc, char** argv) try {
   ui_thread = GetCurrentThreadId();
   WindowsMaintenanceOptions options; options.update = true; options.target_label = "fixture";
   options.accepted = [&](const MaintenancePlan& plan, bool reopen) {
-    Worker(); Require(plan.sessions.size() == 13 && reopen == !mode.starts_with("no-reopen"), "acceptance did not receive captured mixed session plan");
+    Worker(); Require(plan.sessions.size() == (mode == "layout-stability" ? 34u : 13u)
+        && reopen == !mode.starts_with("no-reopen"), "acceptance did not receive captured mixed session plan");
     ++accepted;
     if (mode == "acceptance-failure") throw std::runtime_error("Synthetic handoff refusal");
+    if (mode == "long-error") throw std::runtime_error(LongError());
   };
   options.apply = [&](const InstallationLease&) {
     Worker(); ++applies;
@@ -136,22 +289,75 @@ int main(int argc, char** argv) try {
     try {
     Wait([&] { window = FixtureWindow(); return window && GetDlgItem(window, 206); });
     const auto action = GetDlgItem(window, 206);
-    Wait([&] { return IsWindowEnabled(action) && Text(action) == L"Update and restart 13"; });
-    Require(SendMessageW(GetDlgItem(window, 201), LVM_GETITEMCOUNT, 0, 0) == 13, "list did not display thirteen sessions");
-    Require(Text(GetDlgItem(window, 202)).find(L"12 profiles + 1 ordinary") != std::wstring::npos,
+    Wait([] { return inspected.load(); });
+    const auto geometry = Bounds(window);
+    Require(!(GetWindowLongPtrW(window, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)),
+        "session window can resize independently of its fixed layout");
+    Require(!IsWindowEnabled(action), "loading preview was prematurely confirmable");
+    allow_inspection = true;
+    const auto count = mode == "layout-stability" ? 34 : 13;
+    const auto action_label = L"Update and restart " + std::to_wstring(count);
+    Wait([&] { return IsWindowEnabled(action) && Text(action) == action_label; });
+    Unshifted(window, geometry);
+    Require(SendMessageW(GetDlgItem(window, 201), LVM_GETITEMCOUNT, 0, 0) == count, "list did not display the captured sessions");
+    Require(Text(GetDlgItem(window, 202)).find(mode == "layout-stability" ? L"33 profiles + 1 ordinary" : L"12 profiles + 1 ordinary") != std::wstring::npos,
         "summary did not include the ordinary session");
-    Require(Text(action) == L"Update and restart 13", "confirmation did not disclose total affected sessions");
-    if (mode == "cancel") { SendMessageW(GetDlgItem(window, 207), BM_CLICK, 0, 0); return; }
+    Require(Text(action) == action_label, "confirmation did not disclose total affected sessions");
+    if (mode == "layout-stability") FixedHeaderGestures(window, geometry);
+    Capture(window);
+    if (mode == "cancel") {
+      const auto cancel = GetDlgItem(window, 207);
+      Focus(cancel);
+      Require((GetWindowLongPtrW(cancel, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+          "cancel button lost its owner-drawn style after keyboard focus");
+      PostMessageW(cancel, WM_KEYDOWN, VK_SPACE, 0);
+      PostMessageW(cancel, WM_KEYUP, VK_SPACE, static_cast<LPARAM>(0xc0000001));
+      Wait([&] { return !IsWindow(window); });
+      return;
+    }
     if (mode.starts_with("no-reopen")) {
       SendMessageW(GetDlgItem(window, 205), BM_SETCHECK, BST_UNCHECKED, 0);
       SendMessageW(window, WM_COMMAND, 205, reinterpret_cast<LPARAM>(GetDlgItem(window, 205)));
       Require(Text(action) == L"Close sessions and update", "unchecked reopen kept a restart promise");
+      Unshifted(window, geometry);
     }
-    SendMessageW(action, BM_CLICK, 0, 0);
+    Focus(GetDlgItem(window, 201)); TabTo(window, action);
+    Require((GetWindowLongPtrW(action, GWL_STYLE) & BS_TYPEMASK) == BS_OWNERDRAW,
+        "native Tab navigation converted the owner-drawn primary button style");
+    PostMessageW(action, WM_KEYDOWN, VK_RETURN, 0);
+    if (mode == "layout-stability") {
+      Wait([&] { return progress_waiting.load() && Text(GetDlgItem(window, 203)).find(L"Long fixture error") != std::wstring::npos; });
+      Unshifted(window, geometry);
+      const auto list = GetDlgItem(window, 201);
+      LVITEMW selected{}; selected.stateMask = LVIS_SELECTED | LVIS_FOCUSED; selected.state = selected.stateMask;
+      SendMessageW(list, LVM_SETITEMSTATE, 30, reinterpret_cast<LPARAM>(&selected));
+      SendMessageW(list, LVM_ENSUREVISIBLE, 32, FALSE);
+      const auto top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0);
+      Require(top > 0, "many-session fixture did not exercise scrolling");
+      const auto status_style = GetWindowLongPtrW(GetDlgItem(window, 203), GWL_STYLE);
+      Require((status_style & ES_READONLY) && (status_style & ES_MULTILINE) && (status_style & WS_VSCROLL),
+          "long status is not in a fixed scrollable read-only multiline control");
+      Require(Text(GetDlgItem(window, 203)).size() > 1000, "long diagnostic was truncated in the text control");
+      allow_progress = true;
+      Wait([&] { return IsWindowEnabled(action) && Text(action) == L"Retry failed sessions"; });
+      Unshifted(window, geometry);
+      Require(SendMessageW(list, LVM_GETNEXTITEM, -1, LVNI_SELECTED) == 30, "progress lost session selection");
+      Require(SendMessageW(list, LVM_GETTOPINDEX, 0, 0) == top, "progress shifted the session scroll position");
+      Require(starts == 33, "many-session restart did not preserve successful rows");
+      SendMessageW(action, BM_CLICK, 0, 0);
+      Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && starts == 34; });
+      Unshifted(window, geometry);
+      Require(SendMessageW(list, LVM_GETNEXTITEM, -1, LVNI_SELECTED) == 30
+          && SendMessageW(list, LVM_GETTOPINDEX, 0, 0) == top, "completion shifted session navigation");
+    } else
     if (mode == "acceptance-failure") {
       Wait([&] { return Text(GetDlgItem(window, 204)).empty() && Text(GetDlgItem(window, 203)).find(L"Synthetic handoff refusal") != std::wstring::npos; });
       Require(!IsWindowEnabled(action), "failed acceptance allowed another authenticated handoff");
       Require(applies == 0 && starts == 0, "failed acceptance continued operation");
+    } else if (mode == "long-error") {
+      Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && Text(GetDlgItem(window, 203)).find(L"Long fixture error") != std::wstring::npos; });
+      Require(!IsWindowEnabled(action) && applies == 0 && starts == 0, "long acceptance error continued the operation");
+      Require(Text(GetDlgItem(window, 203)).size() > 1000, "long error was not retained for reading");
     } else if (mode == "continuation-loss") {
       Wait([&] { return IsWindowEnabled(GetDlgItem(window, 207)) && Text(GetDlgItem(window, 203)).find(L"Synthetic continuation loss") != std::wstring::npos; });
       Require(!IsWindowEnabled(action), "lost continuation offered stale-plan retry");
@@ -187,14 +393,22 @@ int main(int argc, char** argv) try {
           "retry repeated install, finalization or reservation");
       Require(!IsWindowEnabled(action), "completed retry remained launchable");
     }
+    Unshifted(window, geometry);
     SendMessageW(GetDlgItem(window, 207), BM_CLICK, 0, 0);
-    } catch (...) { if (window) PostMessageW(window, WM_CLOSE, 0, 0); throw; }
+    } catch (...) {
+      allow_inspection = true; allow_progress = true;
+      if (window && IsWindow(window)) {
+        try { Wait([&] { return !IsWindow(window) || IsWindowEnabled(GetDlgItem(window, 207)); }); } catch (...) {}
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      }
+      throw;
+    }
   });
   const auto result = ShowWindowsMaintenance(L"C:/fixture/catalog", L"C:/fixture/game", options);
   controller.get();
   if (mode == "cancel") Require(!result.accepted && !result.completed && reservations == 0 && applies == 0,
       "cancelling preview mutated maintenance state");
-  else if (mode == "acceptance-failure") Require(result.accepted && !result.completed && !result.error.empty(),
+  else if (mode == "acceptance-failure" || mode == "long-error") Require(result.accepted && !result.completed && !result.error.empty(),
       "handoff refusal was not reported");
   else if (mode == "partial-close-failure" || mode == "no-reopen-apply-failure") Require(result.accepted && !result.applied && result.completed,
       "partial close restoration was not reported separately from apply");

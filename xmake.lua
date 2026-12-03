@@ -112,7 +112,7 @@ if is_plat("windows") then
         set_default(false)
         add_deps("stfc-profiles-core")
         add_files("adapters/windows_launcher/launcher.cc", "adapters/windows_launcher/maintenance.cc")
-        add_syslinks("user32", "gdi32", "comctl32")
+        add_syslinks("user32", "gdi32", "comctl32", "uxtheme", "dwmapi")
         set_exceptions("cxx")
     target_end()
 end

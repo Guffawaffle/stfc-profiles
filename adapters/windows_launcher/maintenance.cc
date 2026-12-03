@@ -2,6 +2,7 @@
 // relaunch belong to the shared maintenance coordinator.
 #include "stfc_profiles/windows_maintenance.h"
 #include "stfc_profiles/catalog.h"
+#include "theme.h"
 
 #include <Windows.h>
 #include <commctrl.h>
@@ -19,6 +20,11 @@ namespace {
 constexpr UINT event_ready = WM_APP + 43;
 enum Control { sessions = 201, summary, status, progress, reopen, confirm, cancel, refresh };
 enum class Operation { Inspect, Run, Restore, Retry };
+constexpr int logical_width = 900, logical_height = 636;
+constexpr int installation_path = 209;
+constexpr int status_label = 210;
+constexpr windows_ui::Box session_card{24, 144, 852, 240};
+constexpr windows_ui::Box status_card{24, 400, 852, 88};
 
 std::wstring Wide(std::string_view text) {
   if (text.empty()) return {};
@@ -41,18 +47,66 @@ struct Event {
 struct Window {
   std::filesystem::path root, game;
   WindowsMaintenanceOptions options;
+  windows_ui::Theme theme;
   std::unique_ptr<MaintenanceCoordinator> coordinator;
   std::thread worker;
   std::mutex mutex;
   std::deque<Event> events;
   MaintenancePlan plan;
   WindowsMaintenanceResult result;
+  // Only the UI thread reads these identities while reconciling row updates.
+  std::vector<std::pair<std::uint32_t, std::uint64_t>> rendered;
   // Only the operation worker accesses these between joined operations.
   bool accepted = false, applied = false, finalized = false, accepted_failed = false;
   // Only the UI thread accesses these fields.
   bool busy = false, inspecting = false, preview_valid = false, close_after_inspect = false;
   bool terminal = false, restore = false, retry = false;
 };
+
+void Status(HWND window, const wchar_t* text) {
+  const auto edit = GetDlgItem(window, status);
+  if (!edit) return;
+  SetWindowTextW(edit, text);
+  // Always reserve the diagnostic's scroll rail; a long error may scroll inside
+  // this slot, but it never adds height or moves the footer.
+  ShowScrollBar(edit, SB_VERT, TRUE);
+}
+void Status(HWND window, const std::wstring& text) { Status(window, text.c_str()); }
+
+void Layout(HWND window, Window& state) {
+  using windows_ui::Font;
+  const auto place = [&](int id, windows_ui::Box box, Font font = Font::Body) {
+    state.theme.Place(GetDlgItem(window, id), box, font);
+  };
+  place(installation_path, {24, 108, 852, 20}, Font::Small);
+  place(summary, {44, 158, 812, 22}, Font::Strong);
+  place(sessions, {40, 192, 820, 176});
+  place(status_label, {44, 412, 812, 18}, Font::Small);
+  place(status, {44, 436, 812, 36});
+  place(progress, {24, 504, 852, 6});
+  place(reopen, {24, 524, 500, 22});
+  place(refresh, {24, 568, 112, 40}, Font::Strong);
+  place(cancel, {498, 568, 116, 40}, Font::Strong);
+  place(confirm, {630, 564, 246, 48}, Font::Strong);
+  const auto list = GetDlgItem(window, sessions);
+  // Count, text, progress and scroll-bar changes never auto-size a column.
+  constexpr int widths[] = {248, 82, 80, 126, 252};
+  for (int column = 0; column != 5; ++column)
+    SendMessageW(list, LVM_SETCOLUMNWIDTH, column, state.theme.Px(widths[column]));
+  state.theme.StyleList(list);
+  const auto header = reinterpret_cast<HWND>(SendMessageW(list, LVM_GETHEADER, 0, 0));
+  state.theme.SetFont(header, Font::Small);
+  // Header font changes otherwise defer their height calculation until the
+  // first row arrives, shifting the loading table by a few pixels.
+  RECT client{}; GetClientRect(list, &client);
+  SendMessageW(list, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+  WINDOWPOS header_position{};
+  HDLAYOUT header_layout{&client, &header_position};
+  if (SendMessageW(header, HDM_LAYOUT, 0, reinterpret_cast<LPARAM>(&header_layout)))
+    SetWindowPos(header, header_position.hwndInsertAfter, header_position.x, header_position.y,
+                 header_position.cx, header_position.cy, header_position.flags | SWP_NOACTIVATE);
+  ShowScrollBar(GetDlgItem(window, status), SB_VERT, TRUE);
+}
 
 void Queue(HWND window, Window& state, Event event) {
   {
@@ -121,8 +175,24 @@ void RowText(HWND list, int row, int column, const std::wstring& text) {
 void Populate(HWND window, Window& state) {
   const auto list = GetDlgItem(window, sessions);
   const auto top = static_cast<int>(SendMessageW(list, LVM_GETTOPINDEX, 0, 0));
+  const auto selected = static_cast<int>(SendMessageW(list, LVM_GETNEXTITEM, -1, LVNI_SELECTED));
+  const auto focused = static_cast<int>(SendMessageW(list, LVM_GETNEXTITEM, -1, LVNI_FOCUSED));
+  const auto identity = [&](int index) {
+    return index >= 0 && static_cast<std::size_t>(index) < state.rendered.size()
+        ? state.rendered[static_cast<std::size_t>(index)]
+        : std::pair<std::uint32_t, std::uint64_t>{};
+  };
+  const auto selected_identity = identity(selected), focused_identity = identity(focused), top_identity = identity(top);
+  RECT row_bounds{}; row_bounds.left = LVIR_BOUNDS;
+  const auto had_row = SendMessageW(list, LVM_GETITEMRECT, 0, reinterpret_cast<LPARAM>(&row_bounds)) != 0;
+  const auto row_height = had_row ? row_bounds.bottom - row_bounds.top : 0;
   SendMessageW(list, WM_SETREDRAW, FALSE, 0);
-  SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+  auto old_count = static_cast<int>(SendMessageW(list, LVM_GETITEMCOUNT, 0, 0));
+  while (old_count > static_cast<int>(state.plan.sessions.size()))
+    SendMessageW(list, LVM_DELETEITEM, --old_count, 0);
+  std::vector<std::pair<std::uint32_t, std::uint64_t>> rendered;
+  rendered.reserve(state.plan.sessions.size());
+  int selected_row = -1, focused_row = -1, top_row = top;
   std::size_t ordinary = 0, changed = 0;
   for (std::size_t index = 0; index < state.plan.sessions.size(); ++index) {
     const auto& session = state.plan.sessions[index];
@@ -131,15 +201,37 @@ void Populate(HWND window, Window& state) {
       if (session.phase == "ready" || session.phase == "started" || session.phase == "restarted" || FailedRestart(session)) ++changed;
     } else if (session.phase == "stopped" || session.phase == "close-failed") ++changed;
     auto label = Wide(session.label.empty() ? (session.profile_id.empty() ? "Ordinary login" : session.profile_id) : session.label);
-    LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = static_cast<int>(index); item.pszText = label.data();
-    SendMessageW(list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
-    RowText(list, item.iItem, 1, session.profile_id.empty() ? L"Ordinary" : L"Profile");
-    RowText(list, item.iItem, 2, std::to_wstring(session.restarted_process_id ? session.restarted_process_id : session.process_id));
-    RowText(list, item.iItem, 3, Phase(session.phase));
-    RowText(list, item.iItem, 4, Wide(session.message));
+    const auto row = static_cast<int>(index);
+    if (row >= old_count) {
+      LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = row; item.pszText = label.data();
+      SendMessageW(list, LVM_INSERTITEMW, 0, reinterpret_cast<LPARAM>(&item));
+    } else RowText(list, row, 0, label);
+    RowText(list, row, 1, session.profile_id.empty() ? L"Ordinary" : L"Profile");
+    RowText(list, row, 2, std::to_wstring(session.restarted_process_id ? session.restarted_process_id : session.process_id));
+    RowText(list, row, 3, Phase(session.phase));
+    RowText(list, row, 4, Wide(session.message));
+    const auto key = std::pair{session.process_id, session.started};
+    rendered.push_back(key);
+    if (key == selected_identity) selected_row = row;
+    if (key == focused_identity) focused_row = row;
+    if (key == top_identity) top_row = row;
   }
-  if (top > 0 && top < static_cast<int>(state.plan.sessions.size()))
-    SendMessageW(list, LVM_ENSUREVISIBLE, top, FALSE);
+  LVITEMW selection{}; selection.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+  SendMessageW(list, LVM_SETITEMSTATE, -1, reinterpret_cast<LPARAM>(&selection));
+  if (selected_row >= 0) {
+    selection.stateMask = LVIS_SELECTED; selection.state = LVIS_SELECTED;
+    SendMessageW(list, LVM_SETITEMSTATE, selected_row, reinterpret_cast<LPARAM>(&selection));
+  }
+  if (focused_row >= 0) {
+    selection.stateMask = LVIS_FOCUSED; selection.state = LVIS_FOCUSED;
+    SendMessageW(list, LVM_SETITEMSTATE, focused_row, reinterpret_cast<LPARAM>(&selection));
+  }
+  if (!rendered.empty() && row_height > 0) {
+    top_row = std::clamp(top_row, 0, static_cast<int>(rendered.size()) - 1);
+    const auto current_top = static_cast<int>(SendMessageW(list, LVM_GETTOPINDEX, 0, 0));
+    if (current_top != top_row) SendMessageW(list, LVM_SCROLL, 0, (top_row - current_top) * row_height);
+  }
+  state.rendered = std::move(rendered);
   SendMessageW(list, WM_SETREDRAW, TRUE, 0);
   InvalidateRect(list, nullptr, TRUE);
   const auto count = state.plan.sessions.size();
@@ -154,7 +246,7 @@ void Populate(HWND window, Window& state) {
     if (!detail.empty()) detail += L"\n";
     detail += Wide(state.plan.message);
   }
-  if (!detail.empty()) SetDlgItemTextW(window, status, detail.c_str());
+  if (!detail.empty()) Status(window, detail);
 }
 
 void Controls(HWND window, Window& state) {
@@ -180,7 +272,7 @@ void Begin(HWND window, Window& state, Operation operation, bool reopen_sessions
   state.busy = true;
   state.inspecting = operation == Operation::Inspect;
   Controls(window, state);
-  SetDlgItemTextW(window, status, operation == Operation::Inspect ? L"Inspecting running sessions…"
+  Status(window, operation == Operation::Inspect ? L"Inspecting running sessions…"
       : operation == Operation::Run ? L"Checking the displayed session plan…" : L"Reopening stopped sessions…");
   try {
     state.worker = std::thread([window, &state, operation, reopen_sessions] {
@@ -252,6 +344,41 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
   }
   try {
+    if (state && message == WM_PAINT) {
+      const auto title = state->options.update ? L"Update your sessions" : L"Restart your sessions";
+      const auto subtitle = state->options.update
+          ? L"One installation update. The same profiles when you return."
+          : L"Return to the sessions you have open. Other profiles stay closed.";
+      state->theme.Paint(window, {session_card, status_card}, 552, state->options.appearance,
+                         title, subtitle, L"SESSION CONTROL");
+      return 0;
+    }
+    if (state && message == WM_ERASEBKGND) return 1;
+    if (state && message == WM_DRAWITEM
+        && state->theme.DrawButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lparam), confirm)) return TRUE;
+    if (state) {
+      const auto color = state->theme.Colors(message, wparam, lparam);
+      if (color) return color;
+    }
+    if (state && message == WM_DPICHANGED) {
+      state->theme.DpiChanged(window, wparam, lparam);
+      state->theme.SizeWindow(window, logical_width, logical_height);
+      Layout(window, *state);
+      InvalidateRect(window, nullptr, TRUE);
+      return 0;
+    }
+    if (state && (message == WM_SETTINGCHANGE || message == WM_THEMECHANGED)) {
+      state->theme.Attach(window);
+      Layout(window, *state);
+      RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+      return 0;
+    }
+    if (state && message == DM_GETDEFID) return MAKELRESULT(confirm, DC_HASDEFID);
+    if (state && message == WM_NOTIFY) {
+      const auto header = reinterpret_cast<const NMHDR*>(lparam);
+      if (header->code == HDN_BEGINTRACKW || header->code == HDN_BEGINTRACKA
+          || header->code == HDN_DIVIDERDBLCLICKW || header->code == HDN_DIVIDERDBLCLICKA) return TRUE;
+    }
     if (state && message == event_ready) {
       std::deque<Event> events;
       { std::lock_guard lock(state->mutex); events.swap(state->events); }
@@ -264,6 +391,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
           if (event.inspection) state->preview_valid = event.inspected;
           state->result.accepted = event.accepted; state->result.applied = event.applied;
           state->result.completed = event.completed; state->result.error = std::move(event.error);
+          state->theme.Error(GetDlgItem(window, status), !state->result.error.empty());
           state->result.plan = state->plan;
           state->terminal = event.terminal;
           if (!event.inspection && !event.accepted && !state->result.error.empty()) state->preview_valid = false;
@@ -272,16 +400,16 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         }
         Populate(window, *state);
         if (event.finished) {
-          if (!state->result.error.empty()) SetDlgItemTextW(window, status, Wide(state->result.error).c_str());
+          if (!state->result.error.empty()) Status(window, Wide(state->result.error));
           else if (state->result.completed) {
             std::wstring detail = state->options.update && state->result.applied
                 ? L"The update is installed. The session results are shown above."
                 : state->options.update ? L"The update was not installed. Stopped sessions were reopened; see the results above."
                                         : L"The session restart is complete. Results are shown above.";
             if (!state->plan.message.empty()) detail += L"\n" + Wide(state->plan.message);
-            SetDlgItemTextW(window, status, detail.c_str());
+            Status(window, detail);
           }
-          else if (!state->result.accepted) SetDlgItemTextW(window, status,
+          else if (!state->result.accepted) Status(window,
               NeedsAttention(state->plan) ? L"Some sessions need attention. Close those sessions manually, then Refresh before continuing."
               : L"Only the listed running sessions will close. Saved profiles that are not running stay closed.");
           Controls(window, *state);
@@ -292,7 +420,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     }
     if (state && message == WM_COMMAND) {
       const auto id = LOWORD(wparam);
-      if (id == cancel) { SendMessageW(window, WM_CLOSE, 0, 0); return 0; }
+      if (id == cancel || id == IDCANCEL) { SendMessageW(window, WM_CLOSE, 0, 0); return 0; }
       if (state->busy) return 0;
       if (id == reopen) { Controls(window, *state); return 0; }
       if (id == refresh && !state->result.accepted && !state->terminal) Begin(window, *state, Operation::Inspect, true);
@@ -308,14 +436,14 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     if (state && message == WM_CLOSE) {
       if (state->busy) {
         if (state->inspecting) state->close_after_inspect = true;
-        SetDlgItemTextW(window, status, L"Please wait for the current operation to finish before closing.");
+        Status(window, L"Please wait for the current operation to finish before closing.");
         return 0;
       }
       DestroyWindow(window); return 0;
     }
     if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
-  } catch (const std::exception& error) { SetDlgItemTextW(window, status, Wide(error.what()).c_str()); }
-  catch (...) { SetDlgItemTextW(window, status, L"The session window could not complete the operation."); }
+  } catch (const std::exception& error) { Status(window, Wide(error.what())); }
+  catch (...) { Status(window, L"The session window could not complete the operation."); }
   return DefWindowProcW(window, message, wparam, lparam);
 }
 } // namespace
@@ -328,6 +456,7 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
     throw std::invalid_argument("An update requires verified apply and new-host restart operations.");
   INITCOMMONCONTROLSEX common{sizeof(common), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
   if (!InitCommonControlsEx(&common)) throw std::runtime_error("The session window controls could not start.");
+  windows_ui::ThreadDpiScope dpi_scope;
   Window state; state.root = root; state.game = game_directory; state.options = options;
   if (!options.appearance.app_user_model_id.empty())
     (void)SetCurrentProcessExplicitAppUserModelID(options.appearance.app_user_model_id.c_str());
@@ -340,51 +469,61 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
   const auto small_icon = icon(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
   WNDCLASSW type{}; type.lpfnWndProc = Procedure; type.hInstance = GetModuleHandleW(nullptr);
   type.hIcon = large_icon; type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
-  type.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1); type.lpszClassName = L"STFCProfilesMaintenanceV1";
+  type.hbrBackground = nullptr; type.lpszClassName = L"STFCProfilesMaintenanceV1";
   if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     throw std::runtime_error("The session window could not be registered.");
   constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-  RECT bounds{0, 0, 880, 555}; AdjustWindowRectEx(&bounds, style, FALSE, WS_EX_APPWINDOW);
+  auto bounds = state.theme.Rect({0, 0, logical_width, logical_height});
+  AdjustWindowRectExForDpi(&bounds, style, FALSE, WS_EX_APPWINDOW, state.theme.dpi);
   auto title = options.update ? std::wstring{L"Update STFC Mod"} : std::wstring{L"Restart STFC sessions"};
   if (options.update && !options.target_label.empty()) title += L" · " + Wide(options.target_label);
   const auto window = CreateWindowExW(WS_EX_APPWINDOW, type.lpszClassName,
       title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT,
       bounds.right - bounds.left, bounds.bottom - bounds.top, nullptr, nullptr, type.hInstance, &state);
   if (!window) throw std::runtime_error("The session window could not open.");
+  state.theme.Attach(window);
+  state.theme.SizeWindow(window, logical_width, logical_height);
   if (large_icon) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(large_icon));
   if (small_icon) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small_icon));
-  const auto control = [&](const wchar_t* kind, const wchar_t* text, int id, DWORD extra,
-                           int x, int y, int width, int height) {
-    const auto child = CreateWindowExW(0, kind, text, WS_CHILD | WS_VISIBLE | extra, x, y, width, height,
-        window, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), type.hInstance, nullptr);
-    if (!child) throw std::runtime_error("A session window control could not be created.");
-    SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-    return child;
-  };
   try {
-    control(L"STATIC", game_directory.c_str(), 0, SS_PATHELLIPSIS, 20, 16, 840, 24);
-    control(L"STATIC", L"Inspecting running sessions…", summary, 0, 20, 46, 840, 24);
-    const auto detail = options.update ? L"The update changes this installation for every profile. Only the sessions below will close."
-                                      : L"Restart the sessions currently using this installation. Other saved profiles stay closed.";
-    control(L"STATIC", detail, 0, 0, 20, 78, 840, 34);
-    const auto list = control(WC_LISTVIEWW, L"", sessions,
-        WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 20, 118, 840, 266);
+    using windows_ui::Font;
+    auto& theme = state.theme;
+    theme.Muted(theme.Control(window, L"STATIC", game_directory.c_str(), installation_path,
+        SS_PATHELLIPSIS | SS_NOPREFIX, {24, 108, 852, 20}, Font::Small, false));
+    theme.Control(window, L"STATIC", L"Inspecting running sessions…", summary, SS_NOPREFIX,
+                  {44, 158, 812, 22}, Font::Strong);
+    const auto list = theme.Control(window, WC_LISTVIEWW, L"", sessions,
+        WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_NOSORTHEADER,
+        {40, 192, 820, 176});
     SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
     const wchar_t* labels[] = {L"Session", L"Type", L"PID", L"Status", L"Details"};
-    const int widths[] = {260, 80, 65, 125, 280};
     for (int index = 0; index != 5; ++index) {
-      LVCOLUMNW column{}; column.mask = LVCF_TEXT | LVCF_WIDTH; column.pszText = const_cast<wchar_t*>(labels[index]);
-      column.cx = widths[index]; SendMessageW(list, LVM_INSERTCOLUMNW, index, reinterpret_cast<LPARAM>(&column));
+      LVCOLUMNW column{}; column.mask = LVCF_TEXT; column.pszText = const_cast<wchar_t*>(labels[index]);
+      SendMessageW(list, LVM_INSERTCOLUMNW, index, reinterpret_cast<LPARAM>(&column));
     }
-    control(L"STATIC", L"", status, 0, 20, 398, 840, 44);
-    control(PROGRESS_CLASSW, L"", progress, 0, 20, 448, 840, 16);
-    control(L"BUTTON", L"Reopen these sessions after updating", reopen, BS_AUTOCHECKBOX | WS_TABSTOP, 20, 474, 500, 22);
+    const auto header = reinterpret_cast<HWND>(SendMessageW(list, LVM_GETHEADER, 0, 0));
+    SetWindowLongPtrW(header, GWL_STYLE, GetWindowLongPtrW(header, GWL_STYLE) | HDS_NOSIZING);
+    theme.Muted(theme.Control(window, L"STATIC", L"SESSION STATUS", status_label, SS_NOPREFIX,
+                              {44, 412, 812, 18}, Font::Small));
+    theme.Control(window, L"EDIT", L"", status,
+        ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | ES_NOHIDESEL | WS_VSCROLL | WS_TABSTOP,
+        {44, 436, 812, 36});
+    const auto bar = theme.Control(window, PROGRESS_CLASSW, L"", progress, PBS_SMOOTH, {24, 504, 852, 6});
+    SetWindowTheme(bar, L"", L"");
+    SendMessageW(bar, PBM_SETBARCOLOR, 0, theme.accent);
+    SendMessageW(bar, PBM_SETBKCOLOR, 0, theme.border);
+    theme.Control(window, L"BUTTON", L"Reopen these sessions after updating", reopen,
+        BS_AUTOCHECKBOX | WS_TABSTOP, {24, 524, 500, 22}, Font::Body, false);
     if (!options.update) SetDlgItemTextW(window, reopen, L"Reopen these running sessions");
     SendDlgItemMessageW(window, reopen, BM_SETCHECK, BST_CHECKED, 0);
     if (!options.update) EnableWindow(GetDlgItem(window, reopen), FALSE);
-    control(L"BUTTON", L"Refresh", refresh, WS_TABSTOP, 20, 512, 100, 30);
-    control(L"BUTTON", L"Cancel", cancel, WS_TABSTOP, 510, 512, 110, 30);
-    control(L"BUTTON", L"Checking…", confirm, BS_DEFPUSHBUTTON | WS_TABSTOP, 630, 512, 230, 30);
+    theme.Control(window, L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP,
+                  {24, 568, 112, 40}, Font::Strong);
+    theme.Control(window, L"BUTTON", L"Cancel", cancel, BS_OWNERDRAW | WS_TABSTOP,
+                  {498, 568, 116, 40}, Font::Strong);
+    theme.Control(window, L"BUTTON", L"Checking…", confirm, BS_OWNERDRAW | WS_TABSTOP,
+                  {630, 564, 246, 48}, Font::Strong);
+    Layout(window, state);
     ShowWindow(window, SW_SHOWNORMAL);
     Begin(window, state, Operation::Inspect, true);
     MSG message{};
