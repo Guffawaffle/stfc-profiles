@@ -494,9 +494,11 @@ void OrdinaryLaunchDoesNotRequestIsolation()
     Check(fs::exists(marker),"ordinary child did not record its command line");
     std::ifstream stream(marker);std::string text{std::istreambuf_iterator<char>(stream),{}};
     Check(text.find("-stfc-profile")==std::string::npos && text.find("-logFile")==std::string::npos,"ordinary launch activated isolation or profile log routing");
-    const auto running=f.Call({{"apiVersion",2},{"operation","launcher-state"},{"gameDirectory",game.string()}});
-    Check(running.at("ordinaryActivity")=="running" && running.at("profiles")[0].at("activity")=="running",
-      "external ordinary activity was not exposed for the explicit installation");
+    for (const auto& spelling : {game, fs::canonical(game)}) {
+      const auto running=f.Call({{"apiVersion",2},{"operation","launcher-state"},{"gameDirectory",spelling.string()}});
+      Check(running.at("ordinaryActivity")=="running" && running.at("profiles")[0].at("activity")=="running",
+        "external ordinary activity was not exposed for " + spelling.string() + ": " + running.dump());
+    }
     const auto duplicate=f.Call({{"apiVersion",2},{"operation","launcher-launch"},{"id",id},{"gameDirectory",game.string()}});
     Check(!duplicate.value("ok",false) && duplicate.at("error").at("code")=="already_running",
       "launcher did not recheck ordinary activity before spawning");

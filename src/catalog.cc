@@ -797,8 +797,11 @@ bool AdmittedNamedProcess(std::string_view id, const Json& identity, const Json&
 std::string OrdinaryActivity(const fs::path& root, const fs::path& game, const Json& sessions)
 {
   try {
+    if (!game.is_absolute()) return "unavailable";
+    // Match the launch route's physical directory spelling, including short Windows paths.
+    const auto directory = fs::canonical(game);
     bool unavailable = false;
-    for (const auto& row : ObserveInstallationSessions(root, game)) {
+    for (const auto& row : ObserveInstallationSessions(root, directory)) {
       if (row.phase != "running") {
         unavailable = true;
         continue;
