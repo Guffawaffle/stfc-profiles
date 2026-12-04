@@ -829,7 +829,9 @@ std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& 
 {
   try {
     if (!game.is_absolute()) return "unavailable";
-    const auto expected = fs::canonical(game / "Star Trek Fleet Command");
+    const auto directory = fs::canonical(game);
+    const auto expected = fs::canonical(directory / "Star Trek Fleet Command");
+    if (expected.parent_path() != directory) return "unavailable";
     const auto user = static_cast<std::uint32_t>(geteuid());
     const int needed = proc_listpids(PROC_UID_ONLY, user, nullptr, 0);
     if (needed <= 0 || needed > 1024 * 1024)
@@ -851,7 +853,7 @@ std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& 
       }
       const auto image = Path(candidate);
       std::error_code error;
-      if (!fs::equivalent(image.parent_path(), expected.parent_path(), error)) {
+      if (!fs::equivalent(image.parent_path(), directory, error)) {
         if (error && image.filename() == expected.filename()) unavailable = true;
         continue;
       }
@@ -859,31 +861,35 @@ std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& 
         if (error) unavailable = true;
         continue;
       }
-      const auto before = Process(static_cast<std::uint32_t>(pid), "ordinary.before-arguments", true);
-      if (before.is_null()) continue;
-      if (Path(before.at("executable").get<std::string>()) != image) {
+      try {
+        const auto before = Process(static_cast<std::uint32_t>(pid), "ordinary.before-arguments", true);
+        if (before.is_null()) continue;
+        if (Path(before.at("executable").get<std::string>()) != image) {
+          unavailable = true;
+          continue;
+        }
+        int mib[] = {CTL_KERN, KERN_PROCARGS2, pid};
+        std::size_t size = 0;
+        // Apple's KERN_PROCARGS2 exports argc followed by executable/argv strings.
+        // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c
+        if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size < sizeof(int) || size > 1024 * 1024)
+          Fail("process_unobservable", "The game launch arguments could not be inspected.");
+        std::vector<char> buffer(size);
+        if (sysctl(mib, 3, buffer.data(), &size, nullptr, 0) != 0 || size > buffer.size())
+          Fail("process_unobservable", "The game launch arguments changed during inspection.");
+        const auto arguments = detail::MacActivityArguments(std::string_view(buffer.data(), size));
+        const auto id = detail::ActivityProfile(arguments);
+        const auto after = Process(static_cast<std::uint32_t>(pid), "ordinary.after-arguments", true);
+        if (after.is_null()) continue;
+        if (!Same(before, after)) {
+          unavailable = true;
+          continue;
+        }
+        if (id.empty()) return "running";
+        if (!AdmittedNamedProcess(id, after, sessions)) unavailable = true;
+      } catch (const std::exception&) {
         unavailable = true;
-        continue;
       }
-      int mib[] = {CTL_KERN, KERN_PROCARGS2, pid};
-      std::size_t size = 0;
-      // Apple's KERN_PROCARGS2 exports argc followed by executable/argv strings.
-      // https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c
-      if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0 || size < sizeof(int) || size > 1024 * 1024)
-        Fail("process_unobservable", "The game launch arguments could not be inspected.");
-      std::vector<char> buffer(size);
-      if (sysctl(mib, 3, buffer.data(), &size, nullptr, 0) != 0 || size > buffer.size())
-        Fail("process_unobservable", "The game launch arguments changed during inspection.");
-      const auto arguments = detail::MacActivityArguments(std::string_view(buffer.data(), size));
-      const auto id = detail::ActivityProfile(arguments);
-      const auto after = Process(static_cast<std::uint32_t>(pid), "ordinary.after-arguments", true);
-      if (after.is_null()) continue;
-      if (!Same(before, after)) {
-        unavailable = true;
-        continue;
-      }
-      if (id.empty()) return "running";
-      if (!AdmittedNamedProcess(id, after, sessions)) unavailable = true;
     }
     return unavailable ? "unavailable" : "stopped";
   } catch (const std::exception&) {

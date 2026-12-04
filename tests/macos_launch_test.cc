@@ -28,7 +28,7 @@ Json Call(Json request) {
 int main(int argc, char** argv)
 {
   try {
-    if (argc == 3 && std::string_view(argv[1]) == "--ordinary-observer-fixture") {
+    if (argc >= 3 && std::string_view(argv[1]) == "--ordinary-observer-fixture") {
       for (int i = 0; i < 500 && !fs::exists(argv[2]); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
       return fs::exists(argv[2]) ? 0 : 190;
@@ -181,6 +181,13 @@ int main(int argc, char** argv)
         Check(state.value("ok", false), state.dump());
         return state.at("ordinaryActivity").get<std::string>();
       };
+      const auto wait_activity = [&](std::string_view expected) {
+        for (int i = 0; i < 100; ++i) {
+          if (activity(game) == expected) return;
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        throw std::runtime_error("ordinary observation did not reach " + std::string(expected));
+      };
       Check(activity(game) == "stopped", "empty installation reported running");
       std::vector<Json> profiles;
       std::vector<pid_t> children;
@@ -240,30 +247,37 @@ int main(int argc, char** argv)
       Check(activity(game) == "stopped", "named sessions counted as ordinary");
       const auto alias = fixture / "Alternate Game Name";
       const auto ordinary_stop = fixture / "ordinary.stop";
+      const auto uncertain_stop = fixture / "uncertain.stop";
       fs::create_symlink(game_executable, alias);
-      Child ordinary{fork()};
-      Check(ordinary.pid >= 0, "could not start the ordinary game fixture");
-      if (!ordinary.pid) {
-        execl(alias.c_str(), "alternate label", "--ordinary-observer-fixture", ordinary_stop.c_str(),
-              static_cast<char*>(nullptr));
-        _exit(190);
-      }
-      bool running = false;
-      for (int i = 0; i < 100 && !running; ++i) {
-        running = activity(game) == "running";
-        if (!running) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      }
-      Check(running, "aliased ordinary game was missed alongside named sessions");
+      const auto spawn = [&](const fs::path& stop, const char* selector) {
+        const auto pid = fork();
+        Check(pid >= 0, "could not start the ordinary game fixture");
+        if (!pid) {
+          execl(alias.c_str(), "alternate label", "--ordinary-observer-fixture", stop.c_str(), selector,
+                static_cast<char*>(nullptr));
+          _exit(190);
+        }
+        return Child{pid};
+      };
+      auto uncertain = spawn(uncertain_stop, "-stfc-profile=invalid");
+      wait_activity("unavailable");
+      auto ordinary = spawn(ordinary_stop, nullptr);
+      wait_activity("running");
       const auto other_game = fixture / "other game";
       fs::create_directory(other_game);
       fs::copy_file(game_executable, other_game / game_executable.filename());
       Check(activity(other_game) == "stopped", "ordinary activity leaked between installations");
-      std::ofstream(ordinary_stop) << "stop";
-      int status = 0;
-      Check(waitpid(ordinary.pid, &status, 0) == ordinary.pid, "ordinary game fixture did not stop");
-      ordinary.pid = 0;
-      Check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "ordinary game fixture failed");
-      Check(activity(game) == "stopped", "exited ordinary game remained active");
+      const auto stop = [](Child& process, const fs::path& signal) {
+        std::ofstream(signal) << "stop";
+        int status = 0;
+        Check(waitpid(process.pid, &status, 0) == process.pid, "ordinary game fixture did not stop");
+        process.pid = 0;
+        Check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "ordinary game fixture failed");
+      };
+      stop(ordinary, ordinary_stop);
+      wait_activity("unavailable");
+      stop(uncertain, uncertain_stop);
+      wait_activity("stopped");
     }
     std::cout << "macOS native launch tests passed\n";
     return 0;

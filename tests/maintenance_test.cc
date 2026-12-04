@@ -249,7 +249,7 @@ void OrdinaryActivityObservation() {
           "disposable observation child did not exit");
   };
   wait("stopped");
-  for (const auto* arguments : {L"", L" --tracking_payload \"-stfc-profile\" --xsolla-locale en-US",
+  for (const auto* arguments : {L"", L" --tracking_payload \"opaque -stfc-profile token\" --xsolla-locale en-US",
                                 L" --future-client-switch value"}) {
     const auto pid = f.Start(arguments);
     wait("running");
@@ -262,6 +262,7 @@ void OrdinaryActivityObservation() {
   stop(named);
   wait("stopped");
   for (const auto& arguments : {std::wstring{L" --fixture raw -stfc-profile invalid"},
+                                std::wstring{L" --tracking_payload \"-stfc-profile\" --xsolla-locale en-US"},
                                 L" --fixture raw -stfc-profile " + std::wstring(id.begin(), id.end())}) {
     const auto pid = f.Start(arguments);
     wait("unavailable"); // Invalid or unadmitted named requests never become ordinary absence.
