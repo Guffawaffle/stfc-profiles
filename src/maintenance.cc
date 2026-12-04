@@ -170,10 +170,9 @@ struct Gate {
   std::string identity;
   fs::path path;
   explicit Gate(const fs::path& game) {
-    InstallationLease observation(DefaultCatalogRoot(), game, false, true);
+    const auto root = detail::InitializeMaintenanceCatalog();
+    InstallationLease observation(root, game, false, true);
     identity = observation.PhysicalIdentity();
-    const auto root = DefaultCatalogRoot();
-    fs::create_directories(root / ".locks");
     path = root / ".locks" / ("maintenance-" + observation.Key() + ".lock");
     file = Handle(CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                               OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));

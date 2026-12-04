@@ -105,6 +105,7 @@ private:
   std::unique_ptr<Impl> impl_;
 };
 #if _WIN32
+std::filesystem::path InitializeMaintenanceCatalog();
 std::vector<wchar_t> MaintenanceChildEnvironment(std::string_view authorization);
 void SignalMaintenanceAdmission(std::string_view authorization);
 #endif

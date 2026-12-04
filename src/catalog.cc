@@ -1136,6 +1136,9 @@ fs::path DefaultCatalogRoot()
 void CheckInstallationReady(const fs::path& root, const fs::path& gameDirectory)
 { InstallationReady(root, gameDirectory); }
 #if _WIN32
+fs::path detail::InitializeMaintenanceCatalog()
+{ return CatalogRoot(DefaultCatalogRoot()); }
+
 struct InstallationDirectoryPin {
   HANDLE handle = INVALID_HANDLE_VALUE;
   ~InstallationDirectoryPin() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
