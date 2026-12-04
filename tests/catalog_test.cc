@@ -92,31 +92,46 @@ void ProcessActivityArguments()
     throw std::runtime_error("ambiguous process arguments were accepted");
   };
   Check(detail::ActivityProfile({}).empty(), "empty arguments were not ordinary");
-  Check(detail::ActivityProfile({"--tracking_payload", "-stfc-profile", "--xsolla-locale", "en-US"}).empty(),
+  Check(detail::ActivityProfile({"--tracking_payload", "opaque -stfc-profile token", "--xsolla-locale", "en-US"}).empty(),
     "opaque official-launcher value became a profile selector");
   Check(detail::ActivityProfile({"--unknown-flag", "-stfc-profile", id}) == id,
     "unrelated restart flags hid an explicit named request");
+  Check(detail::ActivityProfile({"-stfc-profile", id, "-logFile", "/fixture/Player.log",
+    "-stfc-profile-browser", "chrome", "-stfc-profile-browser-mode", "isolated"}) == id,
+    "a named launch with an explicit browser could not be observed");
   for (const auto& arguments : std::vector<std::vector<std::string>>{
       {"-stfc-profile"}, {"-stfc-profile", "invalid"}, {"-stfc-profile", id, "-stfc-profile", id},
-      {"-stfc-profile=" + id}, {"--tracking_payload"}})
+      {"-stfc-profile=" + id}, {"--tracking_payload"}, {"-stfc-profile-browser", "chrome"},
+      {"-logFile", "-stfc-profile", id},
+      {"-stfc-profile", id, "-stfc-profile-browser-mode", "isolated"},
+      {"-stfc-profile", id, "-stfc-profile-browser", "chrome", "-stfc-profile-browser-mode", "invalid"}})
     rejected([&] { (void)detail::ActivityProfile(arguments); });
   const std::string executable = "/fixture/game/Star Trek Fleet Command";
-  const auto block = [&](const std::vector<std::string>& arguments) {
+  const auto block = [&](std::string_view path, std::string_view label, const std::vector<std::string>& arguments) {
     const int argc = static_cast<int>(arguments.size()) + 1;
     std::string bytes(sizeof(argc), '\0'); std::memcpy(bytes.data(), &argc, sizeof(argc));
-    bytes += executable; bytes.append(3, '\0'); bytes += executable; bytes += '\0';
+    bytes += path;
+    bytes.append(8 - path.size() % 8, '\0');
+    bytes += label; bytes += '\0';
     for (const auto& argument : arguments) { bytes += argument; bytes += '\0'; }
     bytes += "-stfc-profile"; bytes += '\0'; bytes += id; bytes += '\0'; // Environment is not argv.
     return bytes;
   };
-  Check(detail::MacActivityArguments(block({}), executable).empty(), "Mac observer read environment as arguments");
   const std::vector<std::string> arguments{"--tracking_payload", "", "-stfc-profile", id};
-  Check(detail::MacActivityArguments(block(arguments), executable) == arguments,
-    "Mac observer changed argv values or read beyond argc");
-  rejected([&] { (void)detail::MacActivityArguments("short", executable); });
-  rejected([&] { (void)detail::MacActivityArguments(block({}), "another executable"); });
-  auto truncated = block(arguments); truncated.resize(sizeof(int) + executable.size());
-  rejected([&] { (void)detail::MacActivityArguments(truncated, executable); });
+  for (std::size_t extra = 0; extra < 8; ++extra) {
+    const auto path = executable + std::string(extra, 'x');
+    Check(detail::MacActivityArguments(block(path, "./Game alias", arguments)) == arguments,
+      "Mac observer rejected an alias or changed argv values");
+    Check(detail::MacActivityArguments(block(path, "", {})).empty(), "empty argv[0] consumed the environment");
+    Check(detail::MacActivityArguments(block(path, "", {executable})) == std::vector{executable},
+      "empty argv[0] consumed the first argument");
+  }
+  rejected([&] { (void)detail::MacActivityArguments("short"); });
+  rejected([&] { (void)detail::MacActivityArguments(block("", executable, {})); });
+  auto bad_padding = block("a", executable, {}); bad_padding[sizeof(int) + 2] = 'x';
+  rejected([&] { (void)detail::MacActivityArguments(bad_padding); });
+  auto truncated = block(executable, executable, arguments); truncated.resize(sizeof(int) + executable.size());
+  rejected([&] { (void)detail::MacActivityArguments(truncated); });
 }
 void LauncherStateAndSelection()
 {

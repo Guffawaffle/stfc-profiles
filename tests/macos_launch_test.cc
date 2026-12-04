@@ -28,6 +28,11 @@ Json Call(Json request) {
 int main(int argc, char** argv)
 {
   try {
+    if (argc == 3 && std::string_view(argv[1]) == "--ordinary-observer-fixture") {
+      for (int i = 0; i < 500 && !fs::exists(argv[2]); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      return fs::exists(argv[2]) ? 0 : 190;
+    }
     if (argc >= 5 && std::string_view(argv[1]) == "-stfc-profile" && std::string_view(argv[3]) == "-logFile") {
       Check(std::getenv("DYLD_INSERT_LIBRARIES") && !std::getenv("DYLD_LIBRARY_PATH"), "injection environment mismatch");
       Check(fs::current_path() == fs::canonical(argv[0]).parent_path(), "incorrect launch cwd");
@@ -168,8 +173,15 @@ int main(int argc, char** argv)
     // Catalog end-to-end uses only ephemeral CI runner state and its synthetic Keychain.
     if (std::getenv("STFC_PROFILES_TEST_KEYCHAIN_DIRECTORY")) {
       const auto game = fixture / "game"; fs::create_directory(game);
-      fs::copy_file(fs::canonical(argv[0]), game / "Star Trek Fleet Command");
-      detail::CheckMacLoaderEntitlements(game / "Star Trek Fleet Command");
+      const auto game_executable = game / "Star Trek Fleet Command";
+      fs::copy_file(fs::canonical(argv[0]), game_executable);
+      detail::CheckMacLoaderEntitlements(game_executable);
+      const auto activity = [](const fs::path& directory) {
+        const auto state = Call({{"operation", "launcher-state"}, {"gameDirectory", directory.string()}});
+        Check(state.value("ok", false), state.dump());
+        return state.at("ordinaryActivity").get<std::string>();
+      };
+      Check(activity(game) == "stopped", "empty installation reported running");
       std::vector<Json> profiles;
       std::vector<pid_t> children;
       struct Profiles {
@@ -203,6 +215,8 @@ int main(int argc, char** argv)
         const auto id = profiles.back().at("id");
         Json request{{"operation", "launch"}, {"id", id}, {"gameDirectory", game.string()}, {"runtimeLibrary", library.string()}};
         if (!i) {
+          request["browser"] = "chrome";
+          request["browserMode"] = "isolated";
           void* update = nullptr;
           char* error = nullptr;
           Check(stfc_profiles_acquire_installation_update_lease_v1(nullptr, game.c_str(), &update, &error) == 0
@@ -223,6 +237,33 @@ int main(int argc, char** argv)
         Check(update_refused, "update access admitted beneath a live profile");
       }
       Check(Call({{"operation", "sessions"}}).at("sessions").size() == 2, "independent sessions missing");
+      Check(activity(game) == "stopped", "named sessions counted as ordinary");
+      const auto alias = fixture / "Alternate Game Name";
+      const auto ordinary_stop = fixture / "ordinary.stop";
+      fs::create_symlink(game_executable, alias);
+      Child ordinary{fork()};
+      Check(ordinary.pid >= 0, "could not start the ordinary game fixture");
+      if (!ordinary.pid) {
+        execl(alias.c_str(), "alternate label", "--ordinary-observer-fixture", ordinary_stop.c_str(),
+              static_cast<char*>(nullptr));
+        _exit(190);
+      }
+      bool running = false;
+      for (int i = 0; i < 100 && !running; ++i) {
+        running = activity(game) == "running";
+        if (!running) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+      Check(running, "aliased ordinary game was missed alongside named sessions");
+      const auto other_game = fixture / "other game";
+      fs::create_directory(other_game);
+      fs::copy_file(game_executable, other_game / game_executable.filename());
+      Check(activity(other_game) == "stopped", "ordinary activity leaked between installations");
+      std::ofstream(ordinary_stop) << "stop";
+      int status = 0;
+      Check(waitpid(ordinary.pid, &status, 0) == ordinary.pid, "ordinary game fixture did not stop");
+      ordinary.pid = 0;
+      Check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "ordinary game fixture failed");
+      Check(activity(game) == "stopped", "exited ordinary game remained active");
     }
     std::cout << "macOS native launch tests passed\n";
     return 0;

@@ -632,9 +632,9 @@ std::uint32_t CurrentPid()
   return static_cast<std::uint32_t>(getpid());
 #endif
 }
-// Null means proven absent. Failure to inspect a potentially live process is
+// Null means absent or outside an explicitly requested user scope. Failure to inspect a potentially live process is
 // an explicit failure rather than permission to delete another owner's data.
-Json Process(std::uint32_t pid, std::string_view stage)
+Json Process(std::uint32_t pid, std::string_view stage, [[maybe_unused]] bool current_user_only = false)
 {
 #if _WIN32
   const auto handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
@@ -663,7 +663,7 @@ Json Process(std::uint32_t pid, std::string_view stage)
     if (evidence.kill->result < 0 && evidence.kill->error == ESRCH) return nullptr;
     throw CatalogError("process_unobservable", "A session process could not be inspected safely.", std::move(evidence));
   }
-  if (info.pbi_status == SZOMB) return nullptr;
+  if (info.pbi_status == SZOMB || (current_user_only && info.pbi_uid != geteuid())) return nullptr;
   char path[PROC_PIDPATHINFO_MAXSIZE]{};
   evidence.proc_pidpath = detail::CaptureProcessCall([&] { return proc_pidpath(static_cast<int>(pid), path, sizeof(path)); });
   if (evidence.proc_pidpath->result <= 0)
@@ -828,34 +828,43 @@ std::wstring Quote(std::wstring_view argument)
 std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& sessions)
 {
   try {
+    if (!game.is_absolute()) return "unavailable";
     const auto expected = fs::canonical(game / "Star Trek Fleet Command");
-    const int needed = proc_listpids(PROC_UID_ONLY, static_cast<uint32_t>(getuid()), nullptr, 0);
+    const auto user = static_cast<std::uint32_t>(geteuid());
+    const int needed = proc_listpids(PROC_UID_ONLY, user, nullptr, 0);
     if (needed <= 0 || needed > 1024 * 1024)
       Fail("process_unobservable", "The game process list could not be inspected.");
     std::vector<pid_t> pids(static_cast<std::size_t>(needed) / sizeof(pid_t) + 128);
     const auto capacity = static_cast<int>(pids.size() * sizeof(pid_t));
-    const int bytes = proc_listpids(PROC_UID_ONLY, static_cast<uint32_t>(getuid()), pids.data(), capacity);
+    const int bytes = proc_listpids(PROC_UID_ONLY, user, pids.data(), capacity);
     if (bytes <= 0 || bytes >= capacity || bytes % sizeof(pid_t))
       Fail("process_unobservable", "The game process list is incomplete.");
     bool unavailable = false;
     for (std::size_t i = 0; i < static_cast<std::size_t>(bytes) / sizeof(pid_t); ++i) {
       const auto pid = pids[i];
       if (pid <= 0) continue;
-      char name[1024]{};
-      if (proc_name(pid, name, sizeof(name)) <= 0) {
-        if (kill(pid, 0) == 0 || errno != ESRCH) unavailable = true;
+      char candidate[PROC_PIDPATHINFO_MAXSIZE]{};
+      if (proc_pidpath(pid, candidate, sizeof(candidate)) <= 0) {
+        char name[1024]{};
+        if (proc_name(pid, name, sizeof(name)) > 0 && expected.filename() == name) unavailable = true;
         continue;
       }
-      if (std::string_view(name) != expected.filename().string()) continue;
-      const auto before = Process(static_cast<std::uint32_t>(pid), "ordinary.before-arguments");
-      if (before.is_null()) continue;
-      const auto image = Path(before.at("executable").get<std::string>());
+      const auto image = Path(candidate);
       std::error_code error;
       if (!fs::equivalent(image.parent_path(), expected.parent_path(), error)) {
+        if (error && image.filename() == expected.filename()) unavailable = true;
+        continue;
+      }
+      if (!fs::equivalent(image, expected, error)) {
         if (error) unavailable = true;
         continue;
       }
-      if (image.filename() != expected.filename()) continue;
+      const auto before = Process(static_cast<std::uint32_t>(pid), "ordinary.before-arguments", true);
+      if (before.is_null()) continue;
+      if (Path(before.at("executable").get<std::string>()) != image) {
+        unavailable = true;
+        continue;
+      }
       int mib[] = {CTL_KERN, KERN_PROCARGS2, pid};
       std::size_t size = 0;
       // Apple's KERN_PROCARGS2 exports argc followed by executable/argv strings.
@@ -865,10 +874,9 @@ std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& 
       std::vector<char> buffer(size);
       if (sysctl(mib, 3, buffer.data(), &size, nullptr, 0) != 0 || size > buffer.size())
         Fail("process_unobservable", "The game launch arguments changed during inspection.");
-      const auto arguments = detail::MacActivityArguments(std::string_view(buffer.data(), size),
-                                                          before.at("executable").get_ref<const std::string&>());
+      const auto arguments = detail::MacActivityArguments(std::string_view(buffer.data(), size));
       const auto id = detail::ActivityProfile(arguments);
-      const auto after = Process(static_cast<std::uint32_t>(pid), "ordinary.after-arguments");
+      const auto after = Process(static_cast<std::uint32_t>(pid), "ordinary.after-arguments", true);
       if (after.is_null()) continue;
       if (!Same(before, after)) {
         unavailable = true;

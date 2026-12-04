@@ -375,9 +375,9 @@ std::vector<MaintenanceSession> Inventory(const fs::path& root, const fs::path& 
   do {
     if (CompareStringOrdinal(entry.szExeFile, -1, L"prime.exe", -1, TRUE) != CSTR_EQUAL)
       continue;
-    Handle process(
-        OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ | SYNCHRONIZE,
-                    FALSE, entry.th32ProcessID));
+    constexpr DWORD identity_access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+    constexpr DWORD route_access = identity_access | PROCESS_QUERY_INFORMATION | PROCESS_VM_READ;
+    Handle process(OpenProcess(activity_only ? identity_access : route_access, FALSE, entry.th32ProcessID));
     if (!process) {
       if (GetLastError() == ERROR_INVALID_PARAMETER)
         continue;
@@ -399,7 +399,13 @@ std::vector<MaintenanceSession> Inventory(const fs::path& root, const fs::path& 
     row.executable = image;
     row.label = "Ordinary login";
     try {
-      Route(process.value, row, !activity_only);
+      Handle route;
+      if (activity_only) {
+        route = Handle(OpenProcess(route_access, FALSE, row.process_id));
+        if (!route || Started(route.value) != row.started || WaitForSingleObject(route.value, 0) != WAIT_TIMEOUT)
+          Fail("process_unobservable", "The game process changed before reading its launch arguments.");
+      }
+      Route(activity_only ? route.value : process.value, row, !activity_only);
       if (!SamePath(row.executable, game / "prime.exe"))
         Fail("maintenance_route_unknown", "The physical installation has a different launch spelling.");
       if (!activity_only && !row.profile_id.empty()) {
