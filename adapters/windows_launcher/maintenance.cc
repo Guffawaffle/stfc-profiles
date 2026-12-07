@@ -64,7 +64,25 @@ struct Window {
   // Only the UI thread accesses these fields.
   bool busy = false, inspecting = false, preview_valid = false, close_after_inspect = false;
   bool terminal = false, restore = false, retry = false;
+  bool ordinary_update_pending = false, ordinary_update_running = false;
 };
+
+void Present(HWND window) {
+  ShowWindow(window, SW_SHOWNORMAL);
+  // A DLL host may have inherited STARTF_USESHOWWINDOW/SW_HIDE. Windows uses
+  // that startup value instead of the first ShowWindow request.
+  if (!IsWindowVisible(window))
+    ShowWindow(window, SW_SHOWNORMAL);
+}
+
+bool ConfirmedOrdinaryUpdate(const Window& state) {
+  if (!state.preview_valid || !state.options.confirmed_ordinary_update || state.plan.sessions.size() != 1)
+    return false;
+  const auto& expected = *state.options.confirmed_ordinary_update;
+  const auto& session = state.plan.sessions.front();
+  return session.profile_id.empty() && session.phase == "running" && session.process_id == expected.process_id &&
+         session.started == expected.started;
+}
 
 void Status(HWND window, const wchar_t* text) {
   const auto edit = GetDlgItem(window, status);
@@ -481,12 +499,17 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         events.swap(state->events);
       }
       for (auto& event : events) {
+        bool initial_ordinary_inspection = false, automatic_finished = false;
         state->plan = std::move(event.plan);
         if (event.finished) {
           if (state->worker.joinable())
             state->worker.join();
           state->busy = false;
           state->inspecting = false;
+          if (event.inspection)
+            initial_ordinary_inspection = std::exchange(state->ordinary_update_pending, false);
+          else
+            automatic_finished = std::exchange(state->ordinary_update_running, false);
           if (event.inspection)
             state->preview_valid = event.inspected;
           state->result.accepted = event.accepted;
@@ -527,8 +550,24 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
               Status(window, L"Only the listed sessions will close. After updating, start the game normally to reopen them.");
           }
           Controls(window, *state);
-          if (state->close_after_inspect && !state->result.accepted)
+          if ((state->close_after_inspect && !state->result.accepted) ||
+              (automatic_finished && state->result.accepted && state->result.applied && state->result.completed &&
+               state->result.error.empty() && !state->terminal)) {
             DestroyWindow(window);
+            return 0;
+          }
+          if (initial_ordinary_inspection && ConfirmedOrdinaryUpdate(*state)) {
+            state->ordinary_update_running = true;
+            try {
+              Begin(window, *state, Operation::Run, state->options.reopen_available);
+            } catch (...) {
+              state->ordinary_update_running = false;
+              Present(window);
+              throw;
+            }
+          }
+          if (initial_ordinary_inspection || automatic_finished)
+            Present(window);
         }
       }
       return 0;
@@ -589,6 +628,10 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
     throw std::invalid_argument("Session maintenance requires an explicit catalog and installation.");
   if (options.update && (!options.apply || !options.restart))
     throw std::invalid_argument("An update requires verified apply and new-host restart operations.");
+  if (options.confirmed_ordinary_update &&
+      (!options.update || !options.accepted || !options.confirmed_ordinary_update->process_id ||
+       !options.confirmed_ordinary_update->started))
+    throw std::invalid_argument("A confirmed ordinary update requires its initiating identity and producer callbacks.");
   INITCOMMONCONTROLSEX common{sizeof(common), ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS};
   if (!InitCommonControlsEx(&common))
     throw std::runtime_error("The session window controls could not start.");
@@ -597,6 +640,7 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
   state.root = root;
   state.game = game_directory;
   state.options = options;
+  state.ordinary_update_pending = options.confirmed_ordinary_update.has_value();
   if (!options.appearance.app_user_model_id.empty())
     (void)SetCurrentProcessExplicitAppUserModelID(options.appearance.app_user_model_id.c_str());
   const auto icon = [&](int x, int y) -> HICON {
@@ -678,7 +722,8 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
     theme.Muted(theme.Control(window, L"EDIT", game_directory.c_str(), installation_path,
                               ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, state.layout.installation, Font::Small));
     Layout(window, state);
-    ShowWindow(window, SW_SHOWNORMAL);
+    if (!state.ordinary_update_pending)
+      Present(window);
     Begin(window, state, Operation::Inspect, true);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

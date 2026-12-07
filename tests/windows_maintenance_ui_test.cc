@@ -22,6 +22,7 @@ using namespace stfc::profiles;
 using namespace std::chrono_literals;
 std::atomic_int accepted = 0, applies = 0, finalized = 0, starts = 0, retries = 0, reservations = 0;
 std::atomic_int releases = 0, refreshes = 0, closes = 0;
+std::atomic_int inspections = 0, reserve_attempts = 0;
 std::atomic<DWORD> ui_thread = 0;
 std::atomic_bool inspected = false, allow_inspection = false;
 std::atomic_bool progress_waiting = false, allow_progress = false;
@@ -492,7 +493,12 @@ MaintenanceCoordinator::MaintenanceCoordinator(const std::filesystem::path&, con
   impl_->plan.physical_identity = "fixture-installation";
   inspected = true;
   Wait([] { return allow_inspection.load(); });
-  const auto count = fixture_mode == "oversized-plan" ? 96u : fixture_mode == "layout-stability" ? 34u : 13u;
+  const auto inspection = ++inspections;
+  if (fixture_mode == "ordinary-inspection-failure" && inspection == 1)
+    throw CatalogError("synthetic_inspection", "Synthetic inspection failure");
+  const auto count = fixture_mode.starts_with("ordinary-") ? (fixture_mode == "ordinary-extra-review" ? 2u : 1u)
+                   : fixture_mode == "oversized-plan" ? 96u
+                   : fixture_mode == "layout-stability" ? 34u : 13u;
   for (std::uint32_t index = 0; index != count; ++index) {
     MaintenanceSession session;
     session.process_id = 100 + index;
@@ -500,7 +506,7 @@ MaintenanceCoordinator::MaintenanceCoordinator(const std::filesystem::path&, con
     session.executable = game / "prime.exe";
     session.working_directory = game;
     session.label = index ? "Profile " + std::to_string(index) : "Ordinary login";
-    if (index) {
+    if (index || fixture_mode == "ordinary-named-review") {
       constexpr char hex[] = "0123456789abcdef";
       session.profile_id = std::string(30, '0') + hex[index / 16] + hex[index % 16];
     }
@@ -513,6 +519,10 @@ MaintenanceCoordinator::MaintenanceCoordinator(const std::filesystem::path&, con
       session.profile_id.clear();
       session.label = "Ordinary login";
       session.arguments = {"-ccm", std::string(4096, '\\'), "-logFile", std::string(4096, '\\')};
+    }
+    if (fixture_mode == "ordinary-route-review") {
+      session.phase = "needs-attention";
+      session.message = "Synthetic unverified route";
     }
     impl_->plan.sessions.push_back(std::move(session));
   }
@@ -542,6 +552,9 @@ void MaintenanceCoordinator::SelectStoppedForReopen() {
 void MaintenanceCoordinator::Reserve() {
   Worker();
   Require(!impl_->reserved, "view reserved twice");
+  ++reserve_attempts;
+  if (fixture_mode == "ordinary-reserve-race")
+    throw CatalogError("sessions_changed", "Synthetic session set changed. Refresh before confirming.");
   if (fixture_mode == "oversized-plan")
     detail::CheckMaintenanceIntentCapacity(impl_->plan);
   impl_->reserved = true;
@@ -626,16 +639,22 @@ int main(int argc, char** argv) try {
   fixture_mode = mode;
   ui_thread = GetCurrentThreadId();
   WindowsMaintenanceOptions options;
-  options.update = mode != "restart-preview";
+  const bool ordinary_fixture = mode.starts_with("ordinary-");
+  const auto fixture_count = ordinary_fixture ? (mode == "ordinary-extra-review" ? 2u : 1u)
+                           : mode == "layout-stability" ? 34u : 13u;
+  options.update = mode != "restart-preview" && mode != "ordinary-explicit-review";
   options.target_label = "fixture";
-  options.reopen_available = mode != "no-reopen-unavailable";
+  options.reopen_available = mode != "no-reopen-unavailable" && mode != "ordinary-no-reopen";
+  if (ordinary_fixture && mode != "ordinary-explicit-review")
+    options.confirmed_ordinary_update = WindowsMaintenanceInitiatingSession{
+        mode == "ordinary-pid-review" ? 101u : 100u, mode == "ordinary-created-review" ? 1001u : 1000u};
   options.accepted = [&](const MaintenancePlan& plan, bool reopen) {
     Worker();
-    Require(plan.sessions.size() == (mode == "layout-stability" ? 34u : 13u) &&
-                reopen == !mode.starts_with("no-reopen"),
+    Require(plan.sessions.size() == fixture_count &&
+                reopen == (!mode.starts_with("no-reopen") && mode != "ordinary-no-reopen"),
             "acceptance did not receive captured mixed session plan");
     ++accepted;
-    if (mode == "acceptance-failure")
+    if (mode == "acceptance-failure" || mode == "ordinary-acceptance-failure")
       throw std::runtime_error("Synthetic handoff refusal");
     if (mode == "long-error")
       throw std::runtime_error(LongError());
@@ -643,7 +662,7 @@ int main(int argc, char** argv) try {
   options.apply = [&](const InstallationLease&) {
     Worker();
     ++applies;
-    if (mode == "no-reopen-apply-failure")
+    if (mode == "no-reopen-apply-failure" || mode == "ordinary-apply-failure")
       throw std::runtime_error("Synthetic apply refusal");
   };
   options.after_apply = [&](MaintenanceCoordinator& coordinator, const MaintenanceProgress& report) {
@@ -662,6 +681,17 @@ int main(int argc, char** argv) try {
     if (mode == "continuation-loss")
       throw CatalogError("maintenance_continuation_lost", "Synthetic continuation loss");
   };
+  if (mode == "ordinary-invalid-options") {
+    options.accepted = {};
+    try {
+      (void)ShowWindowsMaintenance(L"C:/fixture/catalog", L"C:/fixture/game", options);
+      throw std::runtime_error("ordinary update accepted missing producer consent callback");
+    } catch (const std::invalid_argument&) {
+      Require(!inspected && !accepted && !closes && !applies, "invalid ordinary option started work");
+      std::cout << "Native maintenance view passed: " << mode << '\n';
+      return 0;
+    }
+  }
   auto controller = std::async(std::launch::async, [&] {
     HWND window = nullptr;
     try {
@@ -671,6 +701,46 @@ int main(int argc, char** argv) try {
       });
       const auto action = GetDlgItem(window, 206);
       Wait([] { return inspected.load(); });
+      if (ordinary_fixture) {
+        Require((IsWindowVisible(window) != FALSE) == (mode == "ordinary-explicit-review"),
+                "ordinary inspection did not preserve its initial presentation contract");
+        allow_inspection = true;
+        if (mode == "ordinary-auto" || mode == "ordinary-no-reopen") {
+          Wait([&] { return !IsWindow(window); }, "successful ordinary update did not close its progress window");
+          return;
+        }
+        const bool automatic_failure = mode == "ordinary-reserve-race" || mode == "ordinary-apply-failure" ||
+                                       mode == "ordinary-acceptance-failure";
+        const auto status = GetDlgItem(window, 203);
+        Wait([&] {
+          return IsWindowVisible(window) && IsWindowEnabled(GetDlgItem(window, 207)) &&
+                 (automatic_failure || IsWindowEnabled(GetDlgItem(window, 208))) &&
+                 (!automatic_failure || Text(status).find(L"Synthetic") != std::wstring::npos);
+        }, "ordinary fallback or failure was not presented");
+        if (mode == "ordinary-apply-failure" || mode == "ordinary-acceptance-failure") {
+          Require(accepted == 1 && reserve_attempts == 1 && applies == (mode == "ordinary-apply-failure" ? 1 : 0),
+                  "ordinary failure repeated or skipped its producer handoff");
+          Require(!starts && !retries, "ordinary failure restarted without explicit recovery");
+          Require(closes == (mode == "ordinary-apply-failure" ? 1 : 0),
+                  "ordinary close preceded successful producer acceptance");
+        } else {
+          Require(!accepted && !closes && !applies && !starts, "ordinary fallback performed maintenance");
+          const auto attempts = mode == "ordinary-reserve-race" ? 1 : 0;
+          Require(reserve_attempts == attempts && !reservations, "ordinary fallback claimed a reservation");
+          const auto before = inspections.load() + refreshes.load();
+          SendMessageW(GetDlgItem(window, 208), BM_CLICK, 0, 0);
+          Wait([&] {
+            return inspections.load() + refreshes.load() > before && IsWindowEnabled(GetDlgItem(window, 208));
+          });
+          Require(!accepted && !closes && !applies && reserve_attempts == attempts,
+                  "refresh silently resubmitted a previously attempted or declined ordinary update");
+          Require(IsWindowVisible(window), "refresh hid the explicit session review");
+        }
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        Wait([&] { return !IsWindow(window); });
+        return;
+      }
+      Require(IsWindowVisible(window), "session review is hidden");
       const auto geometry = Bounds(window);
       Require(!(GetWindowLongPtrW(window, GWL_STYLE) & (WS_THICKFRAME | WS_MAXIMIZEBOX)),
               "session window can resize independently of its fixed layout");
@@ -885,7 +955,19 @@ int main(int argc, char** argv) try {
   });
   const auto result = ShowWindowsMaintenance(L"C:/fixture/catalog", L"C:/fixture/game", options);
   controller.get();
-  if (mode == "cancel" || mode == "restart-preview")
+  if (ordinary_fixture) {
+    if (mode == "ordinary-auto" || mode == "ordinary-no-reopen")
+      Require(result.accepted && result.applied && result.completed && result.error.empty() && accepted == 1 &&
+                  reserve_attempts == 1 && reservations == 1 && closes == 1 && applies == 1 && finalized == 1 &&
+                  starts == (mode == "ordinary-auto" ? 1 : 0),
+              "ordinary update did not complete once through the shared operation path");
+    else if (mode == "ordinary-apply-failure" || mode == "ordinary-acceptance-failure")
+      Require(result.accepted && !result.applied && !result.completed && !result.error.empty() && !starts,
+              "failed ordinary update was reported as a clean success");
+    else
+      Require(!result.accepted && !result.applied && !result.completed && !accepted && !closes && !applies && !starts,
+              "ordinary review fallback changed maintenance state");
+  } else if (mode == "cancel" || mode == "restart-preview")
     Require(!result.accepted && !result.completed && !result.applied && reservations == 0 && applies == 0 &&
                 accepted == 0 && starts == 0,
             "cancelling preview mutated maintenance state");
