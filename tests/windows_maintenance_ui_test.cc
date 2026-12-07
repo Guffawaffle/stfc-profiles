@@ -1,6 +1,7 @@
 #include "../src/maintenance_plan.h"
-// Native view fixture with a disposable coordinator sink. No processes, game
-// files, catalog or account data are inspected or changed by this fixture.
+// Native view fixture with a disposable coordinator sink. Only temporary fixture
+// directories and fixture process identities are inspected. Installed game
+// files, the real catalog and account data are never inspected or changed.
 #include "stfc_profiles/windows_maintenance.h"
 #include "stfc_profiles/catalog.h"
 #include "../adapters/windows_launcher/layout.h"
@@ -23,10 +24,34 @@ using namespace std::chrono_literals;
 std::atomic_int accepted = 0, applies = 0, finalized = 0, starts = 0, retries = 0, reservations = 0;
 std::atomic_int releases = 0, refreshes = 0, closes = 0;
 std::atomic_int inspections = 0, reserve_attempts = 0;
+std::atomic_int presentations = 0;
 std::atomic<DWORD> ui_thread = 0;
 std::atomic_bool inspected = false, allow_inspection = false;
 std::atomic_bool progress_waiting = false, allow_progress = false;
 std::string fixture_mode;
+struct FixtureDirectories {
+  std::filesystem::path root, game, other;
+  FixtureDirectories() {
+    wchar_t temporary[32768]{};
+    if (!GetTempPathW(32768, temporary))
+      throw std::runtime_error("fixture temporary directory unavailable");
+    root = std::filesystem::canonical(temporary) /
+           (L"stfc-maintenance-ui-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    game = root / L"game";
+    other = root / L"other-game";
+    std::filesystem::create_directories(game);
+    std::filesystem::create_directory(other);
+  }
+  ~FixtureDirectories() {
+    std::error_code error;
+    std::filesystem::remove(game, error);
+    std::filesystem::remove(other, error);
+    std::filesystem::remove(root, error);
+  }
+};
+FixtureDirectories& Directories() { static FixtureDirectories directories; return directories; }
+const std::filesystem::path& FixtureGame() { return Directories().game; }
+const std::filesystem::path& OtherFixtureGame() { return Directories().other; }
 void Require(bool value, const char* message) {
   if (!value)
     throw std::runtime_error(message);
@@ -224,7 +249,7 @@ void CopyableInstallationFooter(HWND window) {
   GetClassNameW(path, kind, 32);
   const auto style = GetWindowLongPtrW(path, GWL_STYLE);
   Require(std::wstring_view(kind) == L"Edit" && (style & ES_READONLY) && (style & ES_AUTOHSCROLL) &&
-              (style & WS_TABSTOP) && Text(path) == L"C:/fixture/game",
+              (style & WS_TABSTOP) && Text(path) == FixtureGame(),
           "session installation footer is not a copyable read-only native text field");
   Require(GetNextDlgTabItem(window, primary, FALSE) == path,
           "session installation footer does not follow the primary action in Tab order");
@@ -474,14 +499,162 @@ HWND FixtureWindow() {
   }
   return nullptr;
 }
+std::uint64_t Started() {
+  FILETIME created{}, exited{}, kernel{}, user{};
+  Require(GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user), "fixture process identity unavailable");
+  return (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+DWORD FixtureChild(std::wstring arguments, bool hidden = false) {
+  wchar_t executable[32768]{};
+  Require(GetModuleFileNameW(nullptr, executable, 32768), "fixture executable unavailable");
+  auto command = L"\"" + std::wstring(executable) + L"\" " + arguments;
+  STARTUPINFOW startup{sizeof(startup)};
+  if (hidden) {
+    startup.dwFlags = STARTF_USESHOWWINDOW;
+    startup.wShowWindow = SW_HIDE;
+  }
+  PROCESS_INFORMATION child{};
+  Require(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr,
+                         &startup, &child), "external reveal fixture could not start");
+  struct Child {
+    HANDLE process, thread;
+    ~Child() { CloseHandle(thread); CloseHandle(process); }
+  } handles{child.hProcess, child.hThread};
+  if (WaitForSingleObject(child.hProcess, 5000) != WAIT_OBJECT_0) {
+    TerminateProcess(child.hProcess, 199);
+    WaitForSingleObject(child.hProcess, 5000);
+    throw std::runtime_error("external reveal fixture did not exit");
+  }
+  DWORD result = 0;
+  Require(GetExitCodeProcess(child.hProcess, &result), "fixture child exit status unavailable");
+  return result;
+}
+void ExternalReveal(std::uint64_t started, const wchar_t* game, bool expected, const wchar_t* kind = L"sessions") {
+  const auto result = FixtureChild(L"--reveal-fixture " + std::to_wstring(GetCurrentProcessId()) + L" " +
+                                    std::to_wstring(started) + L" \"" + game + L"\" " + kind);
+  Require(result == (expected ? 0u : 1u),
+          "external reveal did not honor its installation/process guard");
+}
+void ContendedViewGate(const WindowsMaintenanceOptions& options) {
+  std::promise<void> ready;
+  auto ready_future = ready.get_future();
+  std::jthread owner([&](std::stop_token stop) {
+    try {
+      WindowsMaintenancePresentation presentation(FixtureGame(), "sessions");
+      Require(!presentation.Existing(), "fixture view gate unexpectedly reused a view");
+      ready.set_value();
+      while (!stop.stop_requested())
+        std::this_thread::sleep_for(10ms);
+    } catch (...) { ready.set_exception(std::current_exception()); }
+  });
+  ready_future.get();
+  bool refused = false;
+  try {
+    (void)ShowWindowsMaintenance(L"C:/fixture/catalog", FixtureGame(), options);
+  } catch (const std::runtime_error& error) {
+    refused = std::string_view(error.what()).find("Another maintenance window") != std::string_view::npos;
+  }
+  Require(refused && !FixtureWindow() && !inspected && !presentations && !accepted && !reservations && !closes &&
+              !applies && !starts,
+          "contended view gate started another window or operation");
+}
+struct ProducerView {
+  WindowsMaintenancePresentation* presentation = nullptr;
+  std::exception_ptr error;
+};
+LRESULT CALLBACK ProducerProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+  auto* view = reinterpret_cast<ProducerView*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+  if (message == WM_NCCREATE) {
+    view = static_cast<ProducerView*>(reinterpret_cast<CREATESTRUCTW*>(lparam)->lpCreateParams);
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(view));
+  }
+  try {
+    LRESULT result = 0;
+    if (view && view->presentation->HandleMessage(window, message, wparam, lparam, result))
+      return result;
+  } catch (...) {
+    if (view)
+      view->error = std::current_exception();
+  }
+  if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
+  if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
+  return DefWindowProcW(window, message, wparam, lparam);
+}
+void ProducerPresentationFixture() {
+  WindowsMaintenancePresentation presentation(FixtureGame(), "repair");
+  Require(!presentation.Existing(), "producer unexpectedly reused a prior view");
+  ProducerView view{&presentation};
+  WNDCLASSW type{};
+  type.lpfnWndProc = ProducerProcedure;
+  type.hInstance = GetModuleHandleW(nullptr);
+  type.lpszClassName = L"STFCFixtureProducerRepairV1";
+  Require(RegisterClassW(&type), "producer fixture class registration failed");
+  const auto window = CreateWindowExW(WS_EX_APPWINDOW, type.lpszClassName, L"Arbitrary producer caption",
+                                       WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                                       100, 100, 500, 350, nullptr, nullptr, type.hInstance, &view);
+  Require(window, "producer fixture window creation failed");
+  presentation.Attach(window, {}, [&] {
+    Require(GetCurrentThreadId() == ui_thread && IsWindowVisible(window) && !IsIconic(window),
+            "producer reported visibility on the wrong thread or while hidden");
+    ++presentations;
+  });
+  Require(presentation.Present() && presentations == 1, "producer initial presentation failed");
+  auto controller = std::async(std::launch::async, [&] {
+    try {
+      ShowWindow(window, SW_HIDE);
+      Require(!ShowExistingWindowsMaintenance(FixtureGame(), GetCurrentProcessId(), Started()),
+              "sessions alias selected a repair producer");
+      ExternalReveal(Started(), FixtureGame().c_str(), false, L"sessions");
+      ExternalReveal(Started() + 1, FixtureGame().c_str(), false, L"repair");
+      ExternalReveal(Started(), OtherFixtureGame().c_str(), false, L"repair");
+      Require(!IsWindowVisible(window), "producer mismatch changed visibility");
+      ExternalReveal(Started(), FixtureGame().c_str(), true, L"repair");
+      ShowWindow(window, SW_MINIMIZE);
+      Require(ShowExistingWindowsMaintenanceView(FixtureGame(), "repair", GetCurrentProcessId(), Started()) &&
+                  !IsIconic(window), "producer minimized window was not restored");
+      SetWindowPos(window, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+      Require(ShowExistingWindowsMaintenanceView(FixtureGame(), "repair"), "producer off-screen reveal failed");
+      MONITORINFO monitor{sizeof(monitor)};
+      RECT rectangle{};
+      Require(GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
+                  GetWindowRect(window, &rectangle) && rectangle.left >= monitor.rcWork.left &&
+                  rectangle.top >= monitor.rcWork.top && rectangle.right <= monitor.rcWork.right &&
+                  rectangle.bottom <= monitor.rcWork.bottom, "producer default fit left the window off-screen");
+      WindowsMaintenancePresentation duplicate(FixtureGame(), "repair");
+      Require(duplicate.Existing(), "producer duplicate did not reuse its existing view");
+      WindowsMaintenancePresentation sessions_view(FixtureGame(), "sessions");
+      Require(!sessions_view.Existing(), "distinct producer/session kinds shared a creation gate");
+      Require(!ShowExistingWindowsMaintenanceView(FixtureGame(), "bad kind") &&
+                  !ShowExistingWindowsMaintenanceView(FixtureGame(), std::string(32, 'a')) && presentations == 1,
+              "invalid producer kind was accepted or reveal repeated presentation notification");
+    } catch (...) {
+      PostMessageW(window, WM_CLOSE, 0, 0);
+      throw;
+    }
+    PostMessageW(window, WM_CLOSE, 0, 0);
+  });
+  MSG message{};
+  while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+    TranslateMessage(&message);
+    DispatchMessageW(&message);
+  }
+  controller.get();
+  if (view.error)
+    std::rethrow_exception(view.error);
+  Require(!ShowExistingWindowsMaintenanceView(FixtureGame(), "repair"), "destroyed producer endpoint remained active");
+}
 } // namespace
 
 namespace stfc::profiles {
-struct InstallationLease::Impl {};
-InstallationLease::InstallationLease(const std::filesystem::path&, const std::filesystem::path&, bool, bool,
+std::filesystem::path DefaultCatalogRoot() { return L"C:/fixture/catalog"; }
+struct InstallationLease::Impl { std::string identity; };
+InstallationLease::InstallationLease(const std::filesystem::path&, const std::filesystem::path& game, bool, bool,
                                      std::string_view)
-    : impl_(std::make_unique<Impl>()) {}
+    : impl_(std::make_unique<Impl>()) {
+  impl_->identity = std::string(64, game.filename() == L"other-game" ? 'b' : 'a');
+}
 InstallationLease::~InstallationLease() = default;
+const std::string& InstallationLease::PhysicalIdentity() const { return impl_->identity; }
 struct MaintenanceCoordinator::Impl {
   MaintenancePlan plan;
   bool reserved = false;
@@ -633,11 +806,30 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& report, bool fai
 } // namespace stfc::profiles
 
 int main(int argc, char** argv) try {
+  if (argc == 6 && std::string_view(argv[1]) == "--reveal-fixture") {
+    const auto game = std::filesystem::path(argv[4]);
+    const auto pid = std::stoul(argv[2]);
+    const auto started = std::stoull(argv[3]);
+    const bool shown = std::string_view(argv[5]) == "sessions"
+                           ? ShowExistingWindowsMaintenance(game, pid, started)
+                           : ShowExistingWindowsMaintenanceView(game, argv[5], pid, started);
+    return shown ? 0 : 1;
+  }
   const std::string mode = argc == 2 ? argv[1] : "update-retry";
+  if (mode == "hidden-startup") {
+    Require(FixtureChild(L"recover-window", true) == 0, "inherited SW_HIDE recovery fixture failed");
+    std::cout << "Native maintenance view passed: " << mode << '\n';
+    return 0;
+  }
   if (mode == "layout-stability")
     MaintenanceWorkAreaMatrix();
   fixture_mode = mode;
   ui_thread = GetCurrentThreadId();
+  if (mode == "producer-presentation") {
+    ProducerPresentationFixture();
+    std::cout << "Native maintenance view passed: " << mode << '\n';
+    return 0;
+  }
   WindowsMaintenanceOptions options;
   const bool ordinary_fixture = mode.starts_with("ordinary-");
   const auto fixture_count = ordinary_fixture ? (mode == "ordinary-extra-review" ? 2u : 1u)
@@ -645,6 +837,12 @@ int main(int argc, char** argv) try {
   options.update = mode != "restart-preview" && mode != "ordinary-explicit-review";
   options.target_label = "fixture";
   options.reopen_available = mode != "no-reopen-unavailable" && mode != "ordinary-no-reopen";
+  options.presented = [&] {
+    Require(GetCurrentThreadId() == ui_thread.load(), "presentation callback ran off the UI thread");
+    const auto window = FixtureWindow();
+    Require(window && IsWindowVisible(window) && !IsIconic(window), "presentation was reported for an invisible view");
+    ++presentations;
+  };
   if (ordinary_fixture && mode != "ordinary-explicit-review")
     options.confirmed_ordinary_update = WindowsMaintenanceInitiatingSession{
         mode == "ordinary-pid-review" ? 101u : 100u, mode == "ordinary-created-review" ? 1001u : 1000u};
@@ -684,13 +882,18 @@ int main(int argc, char** argv) try {
   if (mode == "ordinary-invalid-options") {
     options.accepted = {};
     try {
-      (void)ShowWindowsMaintenance(L"C:/fixture/catalog", L"C:/fixture/game", options);
+      (void)ShowWindowsMaintenance(L"C:/fixture/catalog", FixtureGame(), options);
       throw std::runtime_error("ordinary update accepted missing producer consent callback");
     } catch (const std::invalid_argument&) {
       Require(!inspected && !accepted && !closes && !applies, "invalid ordinary option started work");
       std::cout << "Native maintenance view passed: " << mode << '\n';
       return 0;
     }
+  }
+  if (mode == "view-gate-contended") {
+    ContendedViewGate(options);
+    std::cout << "Native maintenance view passed: " << mode << '\n';
+    return 0;
   }
   auto controller = std::async(std::launch::async, [&] {
     HWND window = nullptr;
@@ -765,6 +968,52 @@ int main(int argc, char** argv) try {
                                 : options.update ? L"Update and restart " + std::to_wstring(count)
                                                : L"Restart " + std::to_wstring(count) + L" sessions";
       Wait([&] { return IsWindowEnabled(action) && Text(action) == action_label; });
+      if (mode == "recover-window") {
+        Require(presentations == 1, "initial visible presentation was not reported once");
+        const auto list = GetDlgItem(window, 201);
+        LVITEMW selected{};
+        selected.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        selected.state = selected.stateMask;
+        SendMessageW(list, LVM_SETITEMSTATE, 10, reinterpret_cast<LPARAM>(&selected));
+        SendMessageW(list, LVM_ENSUREVISIBLE, 12, FALSE);
+        const auto top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0);
+        ShowWindow(window, SW_HIDE);
+        Require(!IsWindowVisible(window), "fixture could not hide review");
+        Require(!ShowExistingWindowsMaintenance(OtherFixtureGame(), GetCurrentProcessId(), Started()) &&
+                    !ShowExistingWindowsMaintenance(FixtureGame(), GetCurrentProcessId(), Started() + 1) &&
+                    !ShowExistingWindowsMaintenance(FixtureGame(), GetCurrentProcessId() + 1, Started()) &&
+                    !ShowExistingWindowsMaintenance(FixtureGame(), GetCurrentProcessId(), 0) &&
+                    !ShowExistingWindowsMaintenance(L"relative/game"),
+                "reveal accepted an unrelated installation or stale/incomplete process identity");
+        Require(!IsWindowVisible(window), "mismatched reveal changed visibility");
+        ExternalReveal(Started() + 1, FixtureGame().c_str(), false);
+        ExternalReveal(Started(), OtherFixtureGame().c_str(), false);
+        Require(!IsWindowVisible(window), "external mismatch revealed another installation/process");
+        ExternalReveal(Started(), FixtureGame().c_str(), true);
+        Require(IsWindowVisible(window) && !IsIconic(window), "external reveal did not show review");
+        Unshifted(window, geometry, "hidden window recovery");
+        ShowWindow(window, SW_MINIMIZE);
+        Require(IsIconic(window), "fixture could not minimize review");
+        Require(ShowExistingWindowsMaintenance(FixtureGame(), GetCurrentProcessId(), Started()),
+                "minimized review did not acknowledge reveal");
+        Require(!IsIconic(window) && IsWindowVisible(window), "minimized review was not restored");
+        SetWindowPos(window, nullptr, -32000, -32000, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Require(ShowExistingWindowsMaintenance(FixtureGame()), "off-screen review could not be revealed");
+        FitsCurrentWorkArea(window, {201, 202, 203, 204, 205, 206, 207, 208, 209, 210});
+        const auto observations = inspections.load() + refreshes.load();
+        const auto duplicate = ShowWindowsMaintenance(L"C:/fixture/catalog", FixtureGame(), options);
+        Require(duplicate.existing && !duplicate.accepted && !duplicate.applied && !duplicate.completed,
+                "opening the same view did not report reveal-only reuse");
+        Require(inspections + refreshes == observations && presentations == 1 && !accepted && !applies &&
+                    !closes && !starts && !reservations,
+                "reveal/reuse performed or repeated maintenance callbacks");
+        Require(SendMessageW(list, LVM_GETNEXTITEM, -1, LVNI_SELECTED) == 10 &&
+                    SendMessageW(list, LVM_GETTOPINDEX, 0, 0) == top,
+                "reveal/reuse changed session selection or scroll position");
+        PostMessageW(window, WM_CLOSE, 0, 0);
+        Wait([&] { return !IsWindow(window); });
+        return;
+      }
       Unshifted(window, geometry, "loaded");
       Require(SendMessageW(GetDlgItem(window, 201), LVM_GETITEMCOUNT, 0, 0) == count,
               "list did not display the captured sessions");
@@ -967,7 +1216,7 @@ int main(int argc, char** argv) try {
       throw;
     }
   });
-  const auto result = ShowWindowsMaintenance(L"C:/fixture/catalog", L"C:/fixture/game", options);
+  const auto result = ShowWindowsMaintenance(L"C:/fixture/catalog", FixtureGame(), options);
   controller.get();
   if (ordinary_fixture) {
     if (mode == "ordinary-auto" || mode == "ordinary-no-reopen")
@@ -981,7 +1230,7 @@ int main(int argc, char** argv) try {
     else
       Require(!result.accepted && !result.applied && !result.completed && !accepted && !closes && !applies && !starts,
               "ordinary review fallback changed maintenance state");
-  } else if (mode == "cancel" || mode == "restart-preview")
+  } else if (mode == "cancel" || mode == "restart-preview" || mode == "recover-window")
     Require(!result.accepted && !result.completed && !result.applied && reservations == 0 && applies == 0 &&
                 accepted == 0 && starts == 0,
             "cancelling preview mutated maintenance state");

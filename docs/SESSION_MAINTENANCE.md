@@ -98,6 +98,41 @@ snapshot budget. Producer framing must also allow for JSON escaping that snapsho
 
 ## Windows presentation stability
 
+`WindowsMaintenancePresentation` registers a producer's native view using an
+explicit physical installation and bounded kind, such as `repair` or `sessions`.
+It observes and retains the directory namespace directly; presentation works
+without a Profiles catalog or usable installed DLL. Its volume/file-ID SHA-256
+identity uses the same representation as installation admission, but the view
+registration grants no installation access or permission to repair anything.
+The producer constructs it before window creation, checks `Existing()`, attaches
+its own UI-thread window after controls are ready, forwards `HandleMessage`
+including `WM_NCDESTROY`, and uses `Present()` for the first display. An optional
+refit callback lets the producer retain its layout during an explicit reveal;
+the shared adapter also clamps the window to the current monitor's work area.
+
+`ShowExistingWindowsMaintenanceView` is a reveal-only operation for that view
+kind and physical installation. `ShowExistingWindowsMaintenance` selects the
+shared `sessions` kind. It checks the controller's current Windows
+user and process creation identity before sending a bounded presentation request;
+the receiving view also checks its own process and captured physical installation.
+Callers can bind an exact PID and creation time, supplied together. A stale,
+unrelated, inaccessible or unresponsive controller returns false without claiming
+installation custody. The protocol cannot confirm, cancel, install or restart.
+Older views without this protocol do not acknowledge this operation.
+
+An acknowledged reveal restores a hidden or minimized window and fits an
+off-screen window to its nearest current monitor's work area. Windows may still
+decline foreground focus; the view flashes its taskbar button. Opening the same
+installation/kind again reveals the existing view and reports `Existing()`, with
+no producer callbacks. The session view also returns `existing` in its result.
+A per-user physical-installation/kind gate prevents another view
+from starting while the first endpoint is being created; an unresponsive owner
+produces an explicit error rather than a second maintenance operation.
+
+The optional `presented` callback runs once on the UI thread, after visibility
+has been observed. It must not throw and reports presentation only. It supplies
+no evidence of consent, reservation, installation or successful foreground focus.
+
 The picker and maintenance view share the Mac launcher's pale/navy surfaces,
 cyan primary action, system-font hierarchy and 24-pixel logical spacing.
 They follow the Windows application theme and retain native accessible controls.

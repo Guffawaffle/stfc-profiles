@@ -131,7 +131,7 @@ if is_plat("windows") then
             add_includedirs("include")
             add_files("adapters/windows_launcher/" .. entry[2] .. ".cc", "tests/" .. entry[3] .. ".cc")
             add_packages("nlohmann_json")
-            add_syslinks("user32", "gdi32", "comctl32", "shell32", "advapi32", "uxtheme", "dwmapi", "gdiplus")
+            add_syslinks("user32", "gdi32", "comctl32", "shell32", "advapi32", "bcrypt", "uxtheme", "dwmapi", "gdiplus")
         target_end()
     end
 end

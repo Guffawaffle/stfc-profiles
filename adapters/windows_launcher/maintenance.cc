@@ -7,8 +7,12 @@
 
 #include <Windows.h>
 #include <commctrl.h>
+#include <bcrypt.h>
+#include <sddl.h>
 #include <shobjidl.h>
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <mutex>
@@ -19,6 +23,9 @@
 namespace stfc::profiles {
 namespace {
 constexpr UINT event_ready = WM_APP + 43;
+constexpr ULONG_PTR reveal_protocol = 0x53504d31; // SPM1: presentation only.
+constexpr wchar_t maintenance_class[] = L"STFCProfilesMaintenanceV1";
+constexpr wchar_t presentation_property[] = L"STFCProfilesMaintenancePresentationV1";
 enum Control { sessions = 201, summary, status, progress, reopen, confirm, cancel, refresh };
 enum class Operation { Inspect, Run, Restore, Retry };
 constexpr int logical_width = 900, logical_height = 636;
@@ -57,6 +64,7 @@ struct Window {
   std::deque<Event> events;
   MaintenancePlan plan;
   WindowsMaintenanceResult result;
+  std::unique_ptr<WindowsMaintenancePresentation> presentation;
   // Only the UI thread reads these identities while reconciling row updates.
   std::vector<std::pair<std::uint32_t, std::uint64_t>> rendered;
   // Only the operation worker accesses these between joined operations.
@@ -67,12 +75,229 @@ struct Window {
   bool ordinary_update_pending = false, ordinary_update_running = false;
 };
 
-void Present(HWND window) {
-  ShowWindow(window, SW_SHOWNORMAL);
+struct NativeHandle {
+  HANDLE value = nullptr;
+  explicit NativeHandle(HANDLE handle = nullptr) : value(handle) {}
+  NativeHandle(const NativeHandle&) = delete;
+  NativeHandle& operator=(const NativeHandle&) = delete;
+  ~NativeHandle() {
+    if (value)
+      CloseHandle(value);
+  }
+};
+
+// Presentation needs only an existing physical directory, including when the
+// Profiles catalog or installed runtime needs repair. Retain its namespace and
+// use the same volume/file-ID SHA-256 representation as catalog.cc.
+struct PresentationDirectory {
+  std::vector<std::unique_ptr<NativeHandle>> pins;
+  std::string identity;
+  explicit PresentationDirectory(const std::filesystem::path& requested) {
+    namespace fs = std::filesystem;
+    if (!requested.is_absolute() || requested.native().find(wchar_t{}) != requested.native().npos)
+      throw std::invalid_argument("Choose an absolute maintenance installation directory.");
+    auto supplied = requested.lexically_normal();
+    while (supplied != supplied.root_path() && supplied.filename().empty())
+      supplied = supplied.parent_path();
+    supplied.make_preferred();
+    auto directory = fs::canonical(requested);
+    directory.make_preferred();
+    if (CompareStringOrdinal(supplied.c_str(), -1, directory.c_str(), -1, TRUE) != CSTR_EQUAL)
+      throw std::runtime_error("Select the maintenance installation's canonical directory.");
+    std::vector<fs::path> ancestors;
+    for (auto path = directory;; path = path.parent_path()) {
+      ancestors.push_back(path);
+      if (path == path.root_path() || path == path.parent_path())
+        break;
+    }
+    std::reverse(ancestors.begin(), ancestors.end());
+    for (const auto& path : ancestors) {
+      const auto handle = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+      if (handle == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("The maintenance installation namespace could not be retained.");
+      auto pin = std::make_unique<NativeHandle>(handle);
+      FILE_ATTRIBUTE_TAG_INFO attributes{};
+      if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, &attributes, sizeof(attributes)) ||
+          !(attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+          (attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        throw std::runtime_error("The maintenance installation namespace changed or is redirected.");
+      pins.push_back(std::move(pin));
+    }
+    FILE_ID_INFO observed{};
+    if (!GetFileInformationByHandleEx(pins.back()->value, FileIdInfo, &observed, sizeof(observed)))
+      throw std::runtime_error("The maintenance installation's physical identity is unavailable.");
+    std::array<unsigned char, 24> fingerprint{};
+    std::memcpy(fingerprint.data(), &observed.VolumeSerialNumber, sizeof(observed.VolumeSerialNumber));
+    std::memcpy(fingerprint.data() + sizeof(observed.VolumeSerialNumber), observed.FileId.Identifier, 16);
+    std::array<unsigned char, 32> digest{};
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0)
+      throw std::runtime_error("The maintenance installation identity could not be verified.");
+    const auto hashed = BCryptHash(algorithm, nullptr, 0, fingerprint.data(), static_cast<ULONG>(fingerprint.size()),
+                                   digest.data(), static_cast<ULONG>(digest.size()));
+    BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (hashed < 0)
+      throw std::runtime_error("The maintenance installation identity could not be verified.");
+    constexpr char hex[] = "0123456789abcdef";
+    for (const auto byte : digest) {
+      identity += hex[byte >> 4];
+      identity += hex[byte & 15];
+    }
+  }
+};
+
+std::uint64_t ProcessStarted(HANDLE process) {
+  FILETIME created{}, exited{}, kernel{}, user{};
+  if (!GetProcessTimes(process, &created, &exited, &kernel, &user))
+    return 0;
+  return (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+
+std::vector<unsigned char> ProcessUser(HANDLE process) {
+  NativeHandle token;
+  if (!OpenProcessToken(process, TOKEN_QUERY, &token.value))
+    return {};
+  DWORD bytes = 0;
+  GetTokenInformation(token.value, TokenUser, nullptr, 0, &bytes);
+  if (!bytes || bytes > 65536)
+    return {};
+  std::vector<unsigned char> result(bytes);
+  if (!GetTokenInformation(token.value, TokenUser, result.data(), bytes, &bytes))
+    return {};
+  return result;
+}
+
+bool SameUser(HANDLE process) {
+  const auto caller = ProcessUser(GetCurrentProcess()), target = ProcessUser(process);
+  return !caller.empty() && !target.empty() &&
+         EqualSid(reinterpret_cast<const TOKEN_USER*>(caller.data())->User.Sid,
+                  reinterpret_cast<const TOKEN_USER*>(target.data())->User.Sid);
+}
+
+struct RevealRequest {
+  DWORD process_id = 0;
+  DWORD version = 1;
+  std::uint64_t started = 0;
+  char physical_identity[64]{};
+  char kind[32]{};
+};
+static_assert(sizeof(RevealRequest) == 112);
+
+void Layout(HWND window, Window& state);
+void FitLayout(HWND window, Window& state);
+
+struct RevealSearch {
+  std::string physical_identity;
+  std::string kind;
+  std::uint32_t expected_pid = 0;
+  std::uint64_t expected_started = 0;
+  bool shown = false;
+};
+
+BOOL CALLBACK RevealWindow(HWND window, LPARAM parameter) {
+  auto& search = *reinterpret_cast<RevealSearch*>(parameter);
+  try {
+    if (!GetPropW(window, presentation_property))
+      return TRUE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (!pid || (search.expected_pid && pid != search.expected_pid))
+      return TRUE;
+    NativeHandle process{OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid)};
+    if (!process.value || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT || !SameUser(process.value))
+      return TRUE;
+    const auto started = ProcessStarted(process.value);
+    if (!started || (search.expected_started && started != search.expected_started))
+      return TRUE;
+    RevealRequest request;
+    request.process_id = pid;
+    request.started = started;
+    std::memcpy(request.physical_identity, search.physical_identity.data(), search.physical_identity.size());
+    std::memcpy(request.kind, search.kind.data(), search.kind.size());
+    COPYDATASTRUCT data{reveal_protocol, sizeof(request), &request};
+    DWORD checked_pid = 0;
+    GetWindowThreadProcessId(window, &checked_pid);
+    if (checked_pid != pid || WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT)
+      return TRUE;
+    DWORD_PTR reply = 0;
+    if (SendMessageTimeoutW(window, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data),
+                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &reply) && reply == reveal_protocol) {
+      search.shown = true;
+      return FALSE;
+    }
+  } catch (...) {
+    // Discovery/reveal failures cannot authorize or interfere with maintenance.
+  }
+  return TRUE;
+}
+
+bool ViewKind(std::string_view kind) {
+  return !kind.empty() && kind.size() <= 31 &&
+         kind.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") == std::string_view::npos;
+}
+
+bool Reveal(const std::string& identity, std::string_view kind,
+            std::uint32_t expected_pid = 0, std::uint64_t expected_started = 0) {
+  if (identity.size() != 64 || identity.find_first_not_of("0123456789abcdef") != std::string::npos)
+    return false;
+  RevealSearch search{identity, std::string(kind), expected_pid, expected_started};
+  EnumWindows(RevealWindow, reinterpret_cast<LPARAM>(&search));
+  return search.shown;
+}
+
+struct ViewGate {
+  NativeHandle mutex;
+  bool owned = false;
+  ViewGate(const std::string& identity, std::string_view kind) {
+    const auto user = ProcessUser(GetCurrentProcess());
+    PWSTR sid = nullptr;
+    if (user.empty() ||
+        !ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sid))
+      throw std::runtime_error("The maintenance window owner could not be identified.");
+    const std::wstring name = L"Local\\STFCProfilesMaintenanceViewV1-" + std::wstring(sid) + L"-" + Wide(identity) +
+                              L"-" + Wide(kind);
+    LocalFree(sid);
+    mutex.value = CreateMutexW(nullptr, FALSE, name.c_str());
+    if (!mutex.value)
+      throw std::runtime_error("The maintenance window reservation could not be inspected.");
+    const auto result = WaitForSingleObject(mutex.value, 0);
+    owned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+    if (!owned && result != WAIT_TIMEOUT)
+      throw std::runtime_error("The maintenance window reservation could not be verified.");
+  }
+  ~ViewGate() {
+    if (owned)
+      ReleaseMutex(mutex.value);
+  }
+};
+
+bool PresentWindow(HWND window, bool recover, const std::function<void()>& refit) {
+  ShowWindow(window, IsIconic(window) ? SW_RESTORE : SW_SHOWNORMAL);
   // A DLL host may have inherited STARTF_USESHOWWINDOW/SW_HIDE. Windows uses
   // that startup value instead of the first ShowWindow request.
   if (!IsWindowVisible(window))
     ShowWindow(window, SW_SHOWNORMAL);
+  if (recover) {
+    if (refit)
+      refit();
+    MONITORINFO monitor{sizeof(monitor)};
+    RECT current{};
+    if (!GetWindowRect(window, &current) ||
+        !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+      return false;
+    const auto& work = monitor.rcWork;
+    const int width = std::min(current.right - current.left, work.right - work.left);
+    const int height = std::min(current.bottom - current.top, work.bottom - work.top);
+    SetWindowPos(window, nullptr, std::clamp(current.left, work.left, work.right - width),
+                 std::clamp(current.top, work.top, work.bottom - height), width, height,
+                 SWP_NOACTIVATE | SWP_NOZORDER);
+    SetForegroundWindow(window); // Windows may deny focus stealing; visibility still matters.
+    FLASHWINFO flash{sizeof(flash), window, FLASHW_TRAY, 2, 0};
+    FlashWindowEx(&flash);
+  }
+  return IsWindowVisible(window) && !IsIconic(window);
 }
 
 bool ConfirmedOrdinaryUpdate(const Window& state) {
@@ -443,6 +668,11 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
     SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
   }
   try {
+    if (state && state->presentation) {
+      LRESULT result = 0;
+      if (state->presentation->HandleMessage(window, message, wparam, lparam, result))
+        return result;
+    }
     if (state && message == WM_PAINT) {
       const auto title = state->options.update ? L"Update your sessions" : L"Restart your sessions";
       const auto subtitle = state->options.update
@@ -563,12 +793,12 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
               Begin(window, *state, Operation::Run, state->options.reopen_available);
             } catch (...) {
               state->ordinary_update_running = false;
-              Present(window);
+              state->presentation->Present();
               throw;
             }
           }
           if (initial_ordinary_inspection || automatic_finished)
-            Present(window);
+            state->presentation->Present();
         }
       }
       return 0;
@@ -622,6 +852,120 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
 }
 } // namespace
 
+struct WindowsMaintenancePresentation::Impl {
+  std::unique_ptr<PresentationDirectory> observation;
+  std::unique_ptr<ViewGate> gate;
+  std::string kind;
+  HWND window = nullptr;
+  DWORD thread = GetCurrentThreadId();
+  bool existing = false, reported = false;
+  std::function<void()> refit, presented;
+  bool Show(bool recover) {
+    if (!window || GetCurrentThreadId() != thread || !PresentWindow(window, recover, refit))
+      return false;
+    if (!reported) {
+      reported = true;
+      if (presented)
+        presented();
+    }
+    return true;
+  }
+};
+
+WindowsMaintenancePresentation::WindowsMaintenancePresentation(const std::filesystem::path& game_directory,
+                                                               std::string_view kind)
+    : impl_(std::make_unique<Impl>()) {
+  if (!ViewKind(kind) || !game_directory.is_absolute())
+    throw std::invalid_argument("A maintenance view needs an explicit installation and a supported view kind.");
+  impl_->kind = kind;
+  impl_->observation = std::make_unique<PresentationDirectory>(game_directory);
+  const auto& physical_identity = impl_->observation->identity;
+  if (Reveal(physical_identity, kind)) {
+    impl_->existing = true;
+    return;
+  }
+  impl_->gate = std::make_unique<ViewGate>(physical_identity, kind);
+  if (!impl_->gate->owned) {
+    for (int attempt = 0; attempt != 20; ++attempt) {
+      if (Reveal(physical_identity, kind)) {
+        impl_->existing = true;
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    throw std::runtime_error("Another maintenance window is starting or is not responding. No new operation was started.");
+  }
+  impl_->existing = Reveal(physical_identity, kind);
+}
+
+WindowsMaintenancePresentation::~WindowsMaintenancePresentation() {
+  if (impl_->window && GetPropW(impl_->window, presentation_property) == reinterpret_cast<HANDLE>(impl_.get()))
+    RemovePropW(impl_->window, presentation_property);
+}
+
+bool WindowsMaintenancePresentation::Existing() const noexcept { return impl_->existing; }
+
+void WindowsMaintenancePresentation::Attach(HWND window, std::function<void()> refit,
+                                            std::function<void()> presented) {
+  DWORD pid = 0;
+  const auto thread = GetWindowThreadProcessId(window, &pid);
+  if (impl_->existing || impl_->window || !window || GetCurrentThreadId() != impl_->thread ||
+      thread != impl_->thread || pid != GetCurrentProcessId() || GetPropW(window, presentation_property))
+    throw std::invalid_argument("The maintenance view must attach its own new UI-thread window exactly once.");
+  impl_->refit = std::move(refit);
+  impl_->presented = std::move(presented);
+  if (!SetPropW(window, presentation_property, reinterpret_cast<HANDLE>(impl_.get())))
+    throw std::runtime_error("The maintenance view's reveal endpoint could not be registered.");
+  impl_->window = window;
+}
+
+bool WindowsMaintenancePresentation::HandleMessage(HWND window, UINT message, WPARAM, LPARAM lparam,
+                                                    LRESULT& result) {
+  if (impl_->window != window || GetCurrentThreadId() != impl_->thread)
+    return false;
+  if (message == WM_NCDESTROY) {
+    if (GetPropW(window, presentation_property) == reinterpret_cast<HANDLE>(impl_.get()))
+      RemovePropW(window, presentation_property);
+    impl_->window = nullptr;
+    return false;
+  }
+  if (message != WM_COPYDATA)
+    return false;
+  const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+  if (!data || data->dwData != reveal_protocol)
+    return false;
+  result = 0;
+  if (data->cbData != sizeof(RevealRequest) || !data->lpData)
+    return true;
+  RevealRequest request;
+  std::memcpy(&request, data->lpData, sizeof(request));
+  if (request.version == 1 && request.process_id == GetCurrentProcessId() &&
+      request.started == ProcessStarted(GetCurrentProcess()) && request.kind[31] == 0 &&
+      std::string_view(request.kind) == impl_->kind &&
+      std::string_view(request.physical_identity, 64) == impl_->observation->identity && impl_->Show(true))
+    result = reveal_protocol;
+  return true;
+}
+
+bool WindowsMaintenancePresentation::Present() { return impl_->Show(false); }
+
+bool ShowExistingWindowsMaintenanceView(const std::filesystem::path& game_directory, std::string_view kind,
+                                        std::uint32_t expected_pid, std::uint64_t expected_started) {
+  if (!game_directory.is_absolute() || !ViewKind(kind) || (expected_pid == 0) != (expected_started == 0))
+    return false;
+  try {
+    PresentationDirectory observation(game_directory);
+    return Reveal(observation.identity, kind, expected_pid, expected_started);
+  } catch (...) {
+    return false;
+  }
+}
+
+bool ShowExistingWindowsMaintenance(const std::filesystem::path& game_directory,
+                                    std::uint32_t expected_pid, std::uint64_t expected_started) {
+  return ShowExistingWindowsMaintenanceView(game_directory, "sessions", expected_pid, expected_started);
+}
+
 WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& root,
                                                 const std::filesystem::path& game_directory,
                                                 const WindowsMaintenanceOptions& options) {
@@ -641,6 +985,9 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
   state.root = root;
   state.game = game_directory;
   state.options = options;
+  state.presentation = std::make_unique<WindowsMaintenancePresentation>(game_directory, "sessions");
+  if (state.presentation->Existing())
+    return WindowsMaintenanceResult{.existing = true};
   state.ordinary_update_pending = options.confirmed_ordinary_update.has_value();
   if (!options.appearance.app_user_model_id.empty())
     (void)SetCurrentProcessExplicitAppUserModelID(options.appearance.app_user_model_id.c_str());
@@ -659,7 +1006,7 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
   type.hIcon = large_icon;
   type.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
   type.hbrBackground = nullptr;
-  type.lpszClassName = L"STFCProfilesMaintenanceV1";
+  type.lpszClassName = maintenance_class;
   if (!RegisterClassW(&type) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     throw std::runtime_error("The session window could not be registered.");
   constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -723,8 +1070,9 @@ WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& roo
     theme.Muted(theme.Control(window, L"EDIT", game_directory.c_str(), installation_path,
                               ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, state.layout.installation, Font::Small));
     Layout(window, state);
+    state.presentation->Attach(window, [&] { FitLayout(window, state); Layout(window, state); }, options.presented);
     if (!state.ordinary_update_pending)
-      Present(window);
+      state.presentation->Present();
     Begin(window, state, Operation::Inspect, true);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
