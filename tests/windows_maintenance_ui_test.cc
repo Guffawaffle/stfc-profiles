@@ -558,6 +558,25 @@ void ContendedViewGate(const WindowsMaintenanceOptions& options) {
               !applies && !starts,
           "contended view gate started another window or operation");
 }
+void SameThreadViewGate() {
+  {
+    WindowsMaintenancePresentation first(FixtureGame(), "sessions");
+    Require(!first.Existing(), "first pre-attachment view unexpectedly reused another view");
+    bool refused = false;
+    try {
+      WindowsMaintenancePresentation second(FixtureGame(), "sessions");
+    } catch (const std::runtime_error& error) {
+      refused = std::string_view(error.what()).find("Another maintenance window") != std::string_view::npos;
+    }
+    Require(refused && !FixtureWindow() && !inspected && !presentations && !accepted && !reservations &&
+                !closes && !applies && !starts,
+            "same-thread pre-attachment construction recursively acquired the same view gate");
+    WindowsMaintenancePresentation other_kind(FixtureGame(), "repair");
+    Require(!other_kind.Existing(), "reentrant guard blocked a different view kind");
+  }
+  WindowsMaintenancePresentation reacquired(FixtureGame(), "sessions");
+  Require(!reacquired.Existing(), "destruction did not release the thread-local view gate");
+}
 struct ProducerView {
   WindowsMaintenancePresentation* presentation = nullptr;
   std::exception_ptr error;
@@ -892,6 +911,11 @@ int main(int argc, char** argv) try {
   }
   if (mode == "view-gate-contended") {
     ContendedViewGate(options);
+    std::cout << "Native maintenance view passed: " << mode << '\n';
+    return 0;
+  }
+  if (mode == "view-gate-reentrant") {
+    SameThreadViewGate();
     std::cout << "Native maintenance view passed: " << mode << '\n';
     return 0;
   }

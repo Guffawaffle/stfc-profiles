@@ -16,6 +16,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -247,29 +248,48 @@ bool Reveal(const std::string& identity, std::string_view kind,
   return search.shown;
 }
 
+// Win32 mutexes are recursive for their owning thread. Before a new view has
+// attached its window there is no reveal endpoint, so track that thread's held
+// names as well; reentrant construction must not acquire the same gate twice.
+thread_local std::set<std::wstring> owned_view_gates;
 struct ViewGate {
   NativeHandle mutex;
-  bool owned = false;
+  std::wstring name;
+  bool owned = false, registered = false;
   ViewGate(const std::string& identity, std::string_view kind) {
     const auto user = ProcessUser(GetCurrentProcess());
     PWSTR sid = nullptr;
     if (user.empty() ||
         !ConvertSidToStringSidW(reinterpret_cast<const TOKEN_USER*>(user.data())->User.Sid, &sid))
       throw std::runtime_error("The maintenance window owner could not be identified.");
-    const std::wstring name = L"Local\\STFCProfilesMaintenanceViewV1-" + std::wstring(sid) + L"-" + Wide(identity) +
-                              L"-" + Wide(kind);
+    name = L"Local\\STFCProfilesMaintenanceViewV1-" + std::wstring(sid) + L"-" + Wide(identity) + L"-" + Wide(kind);
     LocalFree(sid);
-    mutex.value = CreateMutexW(nullptr, FALSE, name.c_str());
-    if (!mutex.value)
-      throw std::runtime_error("The maintenance window reservation could not be inspected.");
-    const auto result = WaitForSingleObject(mutex.value, 0);
-    owned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
-    if (!owned && result != WAIT_TIMEOUT)
-      throw std::runtime_error("The maintenance window reservation could not be verified.");
+    registered = owned_view_gates.insert(name).second;
+    if (!registered)
+      return;
+    try {
+      mutex.value = CreateMutexW(nullptr, FALSE, name.c_str());
+      if (!mutex.value)
+        throw std::runtime_error("The maintenance window reservation could not be inspected.");
+      const auto result = WaitForSingleObject(mutex.value, 0);
+      owned = result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
+      if (!owned && result != WAIT_TIMEOUT)
+        throw std::runtime_error("The maintenance window reservation could not be verified.");
+      if (!owned) {
+        owned_view_gates.erase(name);
+        registered = false;
+      }
+    } catch (...) {
+      owned_view_gates.erase(name);
+      registered = false;
+      throw;
+    }
   }
   ~ViewGate() {
     if (owned)
       ReleaseMutex(mutex.value);
+    if (registered)
+      owned_view_gates.erase(name);
   }
 };
 
