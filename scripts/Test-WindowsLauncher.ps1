@@ -23,7 +23,7 @@ function Get-SourceSnapshot {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve the Profiles source revision.' }
     $dirty = @(& git status --porcelain=v1)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect Profiles source state.' }
-    $paths = @(& git ls-files --cached --others --exclude-standard -- src include adapters/windows_launcher tests/maintenance_test.cc tests/windows_launcher_ui_test.cc tests/windows_maintenance_ui_test.cc xmake.lua xmake/library.lua scripts/Test-WindowsLauncher.ps1)
+    $paths = @(& git ls-files --cached --others --exclude-standard -- src include adapters/windows_launcher tests/maintenance_test.cc tests/windows_launcher_ui_test.cc tests/windows_maintenance_ui_test.cc tests/windows_maintenance_panel_test_support.h xmake.lua xmake/library.lua scripts/Test-WindowsLauncher.ps1)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate fixture sources.' }
     $hashes = [ordered]@{}
     foreach ($path in ($paths | Sort-Object -Unique)) {

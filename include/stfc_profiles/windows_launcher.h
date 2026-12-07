@@ -8,6 +8,7 @@
 #include <string>
 
 namespace stfc::profiles {
+struct WindowsMaintenancePanelOptions;
 // A producer validates and retains its exact installed runtime under the
 // installation exclusion. The launcher keeps that admission through readiness.
 struct LauncherAdmission {
@@ -22,6 +23,7 @@ struct WindowsLauncherAppearance {
 };
 void ShowWindowsLauncher(const std::filesystem::path& game_directory,
                          std::function<std::unique_ptr<LauncherAdmission>()> admit_launch,
-                         const WindowsLauncherAppearance& appearance = {});
+                         const WindowsLauncherAppearance& appearance = {},
+                         const WindowsMaintenancePanelOptions* maintenance = nullptr);
 } // namespace stfc::profiles
 #endif

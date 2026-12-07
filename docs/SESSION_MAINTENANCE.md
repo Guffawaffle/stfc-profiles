@@ -175,6 +175,48 @@ mixed sessions and long Unicode names/errors. They also exercise real keyboard
 navigation and primary/cancel activation. These are disposable presentation
 fixtures, separate from game-session or signed-update qualification.
 
+## Shared installation panel
+
+`windows_maintenance_panel.h` provides producer-neutral installation controls.
+`ShowWindowsMaintenancePanel` opens a standalone repair view. The optional fourth
+argument to `ShowWindowsLauncher` embeds the same implementation in a Mod tab;
+omitting it preserves the original picker API, controls and geometry. Opening the
+tab performs inspection, without launching a game or installing a package.
+
+The producer supplies UTF-8 installed/details text, opaque choice keys and labels,
+notes, action labels, confirmation text, and an optional backup key/confirmation.
+The SDK never interprets a version, discovers a release, verifies a signature or
+trusts these keys as authorization. Its inspect/install/restore callbacks retain
+all package and installation policy, including revalidation before applying any
+change and the shared session-review/coordinator flow when games must close.
+The panel confirms an installation or restoration before invoking its callback;
+Refresh and external reveal never imply consent.
+
+One owned worker serializes producer callbacks; child panels never start a nested
+message loop. Successful operations re-inspect state before updating the controls.
+An exception clears actionable choices/backup state and displays the diagnostic
+until Refresh establishes current state. A producer should return verified local
+state and backup availability when only optional online choice discovery fails.
+Cancellation is advisory, and Close retains the parent until the worker reaches a
+safe completion. A callback that owns a session-review window must handle its own
+safe cancellation and return; it cannot rely on the panel to destroy that window.
+
+While a producer operation or confirmation is pending, the launcher blocks tab
+changes, hidden Play/Enter and profile mutation. Existing profile launch admission
+and immutable catalog identity checks remain unchanged. The embedded Mod tab uses
+the same physical-installation `repair` presentation gate as standalone recovery;
+an external reveal selects the existing tab and reveals its parent. This protocol
+still grants no authority to install or close sessions.
+
+The embedded page reserves a permanent navigation strip and fits the existing
+440 by 288 minimum logical launcher frame with a 440 by 252 content viewport.
+Standalone installation controls prefer 886 by 576. Both presentations use the
+shared theme, native controls, copyable footer path and fixed notes/status
+viewports with scrolling. Selection, inspection, empty/offline results, long
+diagnostics, cancellation and completion cannot move or resize the frame or its
+controls. Native disposable fixtures cover these transitions independently of
+signed package and live game qualification.
+
 ## Current validation boundary
 
 The Windows implementation has disposable native fixtures covering twelve

@@ -1,6 +1,8 @@
 // Exercise the production picker with a disposable catalog sink. No real
 // catalog, game process, preferences, or installation contents are accessed.
 #include "stfc_profiles/windows_launcher.h"
+#include "stfc_profiles/windows_maintenance_panel.h"
+#include "stfc_profiles/windows_maintenance.h"
 #include "stfc_profiles/catalog.h"
 #include "../adapters/windows_launcher/layout.h"
 #include <Windows.h>
@@ -16,6 +18,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include "windows_maintenance_panel_test_support.h"
 
 namespace {
 using Json = nlohmann::json;
@@ -30,6 +33,7 @@ std::atomic_int ordinary_activity = 0;
 std::atomic_bool externally_running = true;
 std::atomic_bool inspecting = false, allow_inspection = false, launched = false;
 std::atomic_bool pause_refresh = false, refresh_waiting = false, allow_refresh = false;
+std::string expected_game = "C:/fixture/game";
 void Require(bool value, const char* message) {
   if (!value)
     throw std::runtime_error(message);
@@ -576,6 +580,7 @@ void PickerWorkAreaMatrix() {
     }
   }
   PickerFooterContract(PickerLayout(ClientSize{440, 288}));
+  PickerFooterContract(PickerLayout(ClientSize{440, 252}, true));
   bool refused = false;
   try {
     (void)PickerLayout(ClientSize{439, 288});
@@ -599,14 +604,14 @@ std::string ExecuteCatalogRequest(std::string_view request) {
   const auto operation = parsed.at("operation").get<std::string>();
   ++requests;
   if (operation == "launcher-launch") {
-    Require(parsed.at("id") == stopped_id && parsed.at("gameDirectory") == "C:/fixture/game",
+    Require(parsed.at("id") == stopped_id && parsed.at("gameDirectory") == expected_game,
             "picker did not retain the explicit selected profile and installation");
     ++launches;
     launched = true;
     return Json{{"ok", true}, {"profile", {{"id", stopped_id}}}, {"processId", 2026}, {"readiness", "ready"}}.dump();
   }
   Require(operation == "launcher-state", "fixture received an unexpected mutation");
-  Require(parsed.at("gameDirectory") == "C:/fixture/game", "profile observation lost its explicit installation");
+  Require(parsed.at("gameDirectory") == expected_game, "profile observation lost its explicit installation");
   if (parsed.value("ensureDefault", false))
     ++default_requests;
   else
@@ -637,8 +642,363 @@ std::string ExecuteCatalogRequest(std::string_view request) {
 }
 } // namespace stfc::profiles
 
-int main() try {
+namespace {
+void MaintenancePanelWorkAreaMatrix() {
+  using namespace stfc::profiles::windows_ui;
+  for (const auto size : {ClientSize{440, 252}, ClientSize{440, 288}, ClientSize{500, 300},
+                          ClientSize{620, 530}, ClientSize{886, 576}}) {
+    const MaintenancePanelLayout layout(size);
+    for (const auto dpi : {96, 120, 144, 168, 192}) {
+      const auto visible = [&](Box box) {
+        Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 &&
+                    MulDiv(box.x, dpi, 96) + MulDiv(box.width, dpi, 96) <= MulDiv(size.width, dpi, 96) &&
+                    MulDiv(box.y, dpi, 96) + MulDiv(box.height, dpi, 96) <= MulDiv(size.height, dpi, 96),
+                "maintenance compact layout clips or inverts a permanent control");
+      };
+      for (const auto box : {layout.installed, layout.notes, layout.status, layout.progress, layout.refresh,
+                             layout.restore, layout.close, layout.install, layout.installation})
+        visible(box);
+      auto closed_choice = layout.choices;
+      closed_choice.height = layout.dense ? 26 : 36;
+      visible(closed_choice);
+      for (const auto box : layout.cards)
+        visible(box);
+    }
+    Require(layout.refresh.x + layout.refresh.width <= layout.restore.x &&
+                layout.restore.x + layout.restore.width <= layout.close.x &&
+                layout.close.x + layout.close.width <= layout.install.x &&
+                layout.status.y + layout.status.height <= layout.progress.y &&
+                layout.notes.y + layout.notes.height <= layout.status.y &&
+                layout.install.y + layout.install.height <= layout.installation.y,
+            "maintenance fixed notes, actions or footer overlap");
+  }
+  std::cout << "Maintenance work-area matrix passed: 440x252 through 886x576 at 100/125/150/175/200 percent\n";
+}
+HWND NamedFixtureWindow(const wchar_t* kind, const wchar_t* title = nullptr) {
+  struct Search { const wchar_t* kind; const wchar_t* title; HWND found = nullptr; } search{kind, title};
+  EnumWindows([](HWND window, LPARAM value) -> BOOL {
+    auto& search = *reinterpret_cast<Search*>(value);
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    wchar_t name[128]{};
+    GetClassNameW(window, name, 128);
+    if (process == GetCurrentProcessId() && std::wstring_view(name) == search.kind &&
+        (!search.title || Text(window) == search.title)) {
+      search.found = window;
+      return FALSE;
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&search));
+  return search.found;
+}
+HWND EmbeddedPanel(HWND parent) {
+  HWND found = nullptr;
+  EnumChildWindows(parent, [](HWND window, LPARAM value) -> BOOL {
+    wchar_t name[128]{};
+    GetClassNameW(window, name, 128);
+    if (std::wstring_view(name) == L"STFCProfilesMaintenancePanelChildV1") {
+      *reinterpret_cast<HWND*>(value) = window;
+      return FALSE;
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&found));
+  return found;
+}
+void Flushed(HWND window) {
+  DWORD_PTR ignored = 0;
+  Require(SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 2000, &ignored) != 0,
+          "maintenance fixture UI stopped responding");
+}
+void PanelUnshifted(HWND window, const Geometry& expected) {
+  const auto current = Bounds(window);
+  Require(Equal(current.outer, expected.outer) && Equal(current.client, expected.client) &&
+              current.controls.size() == expected.controls.size(), "maintenance state changed its fixed geometry");
+  for (const auto& [control, bounds] : expected.controls) {
+    const auto found = current.controls.find(control);
+    Require(found != current.controls.end() && Equal(bounds, found->second),
+            "maintenance state moved or recreated a control");
+  }
+}
+void PanelReady(HWND panel) {
+  Wait([&] { return IsWindowEnabled(GetDlgItem(panel, 506)); }, "maintenance inspection did not finish");
+  Flushed(panel);
+}
+void Confirmation(const wchar_t* title, bool accept) {
+  HWND dialog = nullptr;
+  Wait([&] { dialog = NamedFixtureWindow(L"#32770", title); return dialog != nullptr; },
+       "maintenance action skipped its native confirmation");
+  Require(GetDlgItem(dialog, IDCANCEL) != nullptr, "maintenance confirmation cannot be cancelled");
+  Require(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDCANCEL,
+          "maintenance confirmation makes the destructive operation the default Enter action");
+  PostMessageW(dialog, WM_COMMAND, accept ? IDOK : IDCANCEL, 0);
+  Wait([&] { return !IsWindow(dialog); }, "maintenance confirmation did not close");
+}
+struct DisposableGame {
+  std::filesystem::path path;
+  DisposableGame() {
+    wchar_t temp[MAX_PATH + 1]{};
+    Require(GetTempPathW(MAX_PATH, temp) != 0, "temporary fixture directory unavailable");
+    path = std::filesystem::path(temp) / (L"stfc-profiles-panel-" + std::to_wstring(GetCurrentProcessId()));
+    Require(std::filesystem::create_directory(path), "disposable fixture directory already exists");
+  }
+  ~DisposableGame() { std::error_code ignored; std::filesystem::remove(path, ignored); }
+};
+struct ProducerFixture {
+  std::atomic_int inspections = 0, installations = 0, restorations = 0, active = 0;
+  std::atomic_bool offline = false, fail = false, held = false, release = false, cancelled = false;
+  std::string installed_key;
+  struct Call {
+    ProducerFixture& owner;
+    explicit Call(ProducerFixture& owner) : owner(owner) {
+      Require(GetCurrentThreadId() != ui_thread.load(), "maintenance producer ran on the UI thread");
+      Require(owner.active.fetch_add(1) == 0, "maintenance producers overlapped");
+    }
+    ~Call() { --owner.active; }
+  };
+  stfc::profiles::WindowsMaintenancePanelOptions Options() {
+    using namespace stfc::profiles;
+    WindowsMaintenancePanelOptions options;
+    options.title = L"Disposable mod maintenance";
+    options.heading = L"Update & repair fixture";
+    options.inspect = [this](const std::function<bool()>&) {
+      Call call(*this);
+      ++inspections;
+      if (fail)
+        throw std::runtime_error(LongError());
+      WindowsMaintenancePanelSnapshot snapshot;
+      snapshot.installed = "Installed fixture payload";
+      snapshot.details = offline ? "Release discovery unavailable; installed state and backup remain available."
+                                 : "Verified fixture inspection";
+      snapshot.backup_key = "opaque-backup";
+      snapshot.backup_confirmation = "Restore the disposable fixture backup?";
+      if (!offline) {
+        snapshot.choices.push_back({"recent-key", "Recent fixture", "Recent release notes\r\n" + LongError(), "Install recent",
+                                    "Install the recent fixture?", false});
+        snapshot.choices.push_back({"recommended-key", "Recommended fixture", "Recommended release notes",
+                                    "Install recommended", "Install the recommended fixture?", true});
+      }
+      return snapshot;
+    };
+    options.install = [this](const WindowsMaintenancePanelChoice& choice, const std::function<bool()>& cancel) {
+      Call call(*this);
+      installed_key = choice.key;
+      ++installations;
+      if (held) {
+        Wait([&] { if (cancel()) cancelled = true; return release.load(); },
+             "held maintenance producer was not safely released");
+      }
+      return std::string("Fixture installation completed");
+    };
+    options.restore = [this](std::string_view key) {
+      Call call(*this);
+      Require(key == "opaque-backup", "restore lost the opaque producer backup key");
+      ++restorations;
+      return std::string("Fixture backup restored");
+    };
+    return options;
+  }
+};
+void PanelSelect(HWND panel, int index) {
+  SendDlgItemMessageW(panel, 503, CB_SETCURSEL, index, 0);
+  SendMessageW(panel, WM_COMMAND, MAKEWPARAM(503, CBN_SELCHANGE), reinterpret_cast<LPARAM>(GetDlgItem(panel, 503)));
+}
+void CloseFixture(HWND window, ProducerFixture& producer) {
+  producer.release = true;
+  for (const auto* title : {L"Confirm installation", L"Restore backup"})
+    if (const auto dialog = NamedFixtureWindow(L"#32770", title))
+      PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
+  if (window && IsWindow(window))
+    PostMessageW(window, WM_CLOSE, 0, 0);
+}
+void PanelCase(std::string_view mode) {
+  using namespace stfc::profiles;
+  DisposableGame game;
+  const auto utf8 = game.path.u8string();
+  expected_game.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+  allow_inspection = true;
+  ui_thread = GetCurrentThreadId();
+  ProducerFixture producer;
+  producer.offline = mode == "offline";
+  producer.held = mode == "busy";
+  auto options = producer.Options();
+  const bool standalone = mode == "standalone";
+  for (int instance = 0; instance != (standalone ? 2 : 1); ++instance) {
+    auto controller = std::async(std::launch::async, [&] {
+      HWND window = nullptr;
+      try {
+        Wait([&] {
+          window = standalone ? NamedFixtureWindow(L"STFCProfilesMaintenancePanelV1") : FixtureWindow();
+          return window && (standalone || (inspecting && IsWindowEnabled(GetDlgItem(window, 106)) &&
+                                           SendDlgItemMessageW(window, 101, CB_GETCOUNT, 0, 0) == 3));
+        }, "maintenance host did not become ready");
+        if (!standalone) {
+          Require(GetDlgItem(window, 113) && GetDlgItem(window, 114), "optional maintenance navigation is missing");
+          Require(producer.inspections == 0, "opening Profiles unexpectedly ran the maintenance producer");
+          if (mode == "controls")
+            Require(ShowExistingWindowsMaintenanceView(game.path, "repair"),
+                    "external repair reveal could not initialize the never-opened Mod tab");
+          else
+            SendMessageW(window, WM_COMMAND, 114, 0);
+        }
+        HWND panel = nullptr;
+        Wait([&] {
+          panel = standalone ? window : EmbeddedPanel(window);
+          return panel && IsWindowVisible(panel) && GetDlgItem(panel, 503);
+        }, "maintenance page did not become visible");
+        PanelReady(panel);
+        if (mode == "controls") {
+          const auto inspected = producer.inspections.load();
+          ShowWindowsMaintenancePanel(game.path, options);
+          Require(producer.inspections == inspected &&
+                      !NamedFixtureWindow(L"STFCProfilesMaintenancePanelV1"),
+                  "duplicate repair opening created a competing panel or reran a producer");
+        }
+        const auto geometry = Bounds(window);
+        FitsCurrentWorkArea(panel, {501, 502, 503, 504, 505, 506, 507, 508, 509});
+        Require(Text(GetDlgItem(panel, 502)).find(L"Installed fixture payload") != std::wstring::npos,
+                "maintenance inspection discarded the installed state");
+        const auto notes_style = GetWindowLongPtrW(GetDlgItem(panel, 504), GWL_STYLE);
+        const auto status_style = GetWindowLongPtrW(GetDlgItem(panel, 505), GWL_STYLE);
+        Require((notes_style & ES_READONLY) && (notes_style & WS_VSCROLL) &&
+                    (status_style & ES_READONLY) && (status_style & WS_VSCROLL),
+                "maintenance notes/status cannot retain scrollable diagnostics");
+        if (mode == "controls")
+          Capture(window, L"STFC_UI_FIXTURE_PANEL_CAPTURE");
+        if (mode == "offline") {
+          Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0 &&
+                      !IsWindowEnabled(GetDlgItem(panel, 507)) && IsWindowEnabled(GetDlgItem(panel, 509)),
+                  "offline release discovery removed backup repair or admitted an empty choice");
+          PostMessageW(panel, WM_COMMAND, 509, 0);
+          Confirmation(L"Restore backup", true);
+          Wait([&] { return producer.restorations == 1; });
+          PanelReady(panel);
+          producer.fail = true;
+          PostMessageW(panel, WM_COMMAND, 506, 0);
+          Wait([&] { return Text(GetDlgItem(panel, 505)).find(L"Long picker diagnostic") != std::wstring::npos; });
+          PanelReady(panel);
+          Require(Text(GetDlgItem(panel, 505)).size() > 1000, "maintenance callback failure lost its diagnostic");
+          ScrollableDiagnostic(GetDlgItem(panel, 505));
+          Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0 &&
+                      !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 509)),
+                  "producer failure advertised stale installation choices or backup authority");
+          PanelUnshifted(window, geometry);
+          producer.fail = false;
+          PostMessageW(panel, WM_COMMAND, 506, 0);
+          Wait([&] { return IsWindowEnabled(GetDlgItem(panel, 509)); });
+          PanelReady(panel);
+          PanelUnshifted(window, geometry);
+        } else {
+          Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 2 &&
+                      SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == 1 &&
+                      Text(GetDlgItem(panel, 504)).find(L"Recommended release notes") != std::wstring::npos,
+                  "maintenance did not honor the producer-selected choice and notes");
+          PanelSelect(panel, 0);
+          Require(Text(GetDlgItem(panel, 504)).find(L"Recent release notes") != std::wstring::npos,
+                  "maintenance choice did not update its notes");
+          ScrollableDiagnostic(GetDlgItem(panel, 504));
+          PanelUnshifted(window, geometry);
+          if (!standalone) {
+            PostMessageW(window, WM_COMMAND, 103, 0);
+            Flushed(window);
+            Require(admissions == 0 && launches == 0, "hidden profile Play admitted a launch on the Mod tab");
+          }
+          if (mode != "busy") {
+            Focus(GetDlgItem(panel, 507));
+            PostMessageW(GetDlgItem(panel, 507), WM_KEYDOWN, VK_RETURN, 0);
+            Confirmation(L"Confirm installation", false);
+            Require(producer.installations == instance, "cancelled maintenance confirmation executed its producer");
+          }
+          PostMessageW(panel, WM_COMMAND, 507, 0);
+          Confirmation(L"Confirm installation", true);
+          Wait([&] { return producer.installations == instance + 1; });
+          Require(producer.installed_key == "recent-key", "installation lost the opaque selected producer choice");
+          if (mode == "busy") {
+            Wait([&] { return !IsWindowEnabled(GetDlgItem(window, 113)) && !IsWindowEnabled(GetDlgItem(window, 114)); });
+            Require(!IsWindowEnabled(GetDlgItem(window, 113)) && !IsWindowEnabled(GetDlgItem(window, 114)),
+                    "busy producer left cross-tab navigation enabled");
+            SendMessageW(window, WM_COMMAND, 113, 0);
+            PostMessageW(window, WM_COMMAND, 103, 0);
+            PostMessageW(GetDlgItem(panel, 507), WM_KEYDOWN, VK_RETURN, 0);
+            Flushed(window);
+            Require(IsWindowVisible(panel) && admissions == 0 && launches == 0 && producer.installations == 1,
+                    "busy maintenance admitted hidden Play, duplicate action, or tab switching");
+            PostMessageW(window, WM_CLOSE, 0, 0);
+            Wait([&] { return producer.cancelled.load(); }, "closing did not signal the owned producer cancellation");
+            Require(IsWindow(window), "maintenance destroyed its parent while the producer still held state");
+            producer.release = true;
+            Wait([&] { return !IsWindow(window); }, "safe producer completion did not close the requested host");
+            return;
+          }
+          PanelReady(panel);
+          Wait([&] { return Text(GetDlgItem(panel, 505)).find(L"Fixture installation completed") != std::wstring::npos; });
+          PanelUnshifted(window, geometry);
+          if (!standalone) {
+            PostMessageW(panel, WM_COMMAND, 509, 0);
+            Confirmation(L"Restore backup", false);
+            Require(producer.restorations == 0, "cancelled backup confirmation executed restore");
+            PostMessageW(panel, WM_COMMAND, 509, 0);
+            Confirmation(L"Restore backup", true);
+            Wait([&] { return producer.restorations == 1; });
+            PanelReady(panel);
+            SendMessageW(window, WM_COMMAND, 113, 0);
+            Require(!IsWindowVisible(panel), "Profiles navigation did not hide the Mod page");
+            Require(ShowExistingWindowsMaintenanceView(game.path, "repair"), "repair reveal did not acknowledge Profiles");
+            Require(IsWindowVisible(panel), "external repair reveal did not select the embedded Mod page");
+            PanelUnshifted(window, geometry);
+          }
+        }
+        Require(admissions == 0 && launches == 0, "maintenance observation or confirmation launched a profile");
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      } catch (...) {
+        CloseFixture(window, producer);
+        throw;
+      }
+    });
+    if (standalone)
+      ShowWindowsMaintenancePanel(game.path, options);
+    else
+      ShowWindowsLauncher(game.path, [] {
+        ++admissions;
+        return std::make_unique<Admission>();
+      }, {}, &options);
+    controller.get();
+    Require(producer.active == 0, "maintenance returned while its producer still owned callback state");
+    Require(!ShowExistingWindowsMaintenanceView(game.path, "repair"), "closed maintenance left a stale reveal endpoint");
+  }
+  std::cout << "Native maintenance case passed: " << mode << '\n';
+}
+void RunPanelCases() {
+  wchar_t executable[32768]{};
+  Require(GetModuleFileNameW(nullptr, executable, 32768) != 0, "fixture executable unavailable");
+  for (const auto* mode : {L"controls", L"busy", L"offline", L"standalone"}) {
+    std::wstring command = L"\"" + std::wstring(executable) + L"\" --panel-" + mode;
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    Require(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process),
+            "could not launch disposable maintenance fixture");
+    CloseHandle(process.hThread);
+    const auto waited = WaitForSingleObject(process.hProcess, 60000);
+    if (waited != WAIT_OBJECT_0) {
+      TerminateProcess(process.hProcess, 90);
+      WaitForSingleObject(process.hProcess, 2000);
+      CloseHandle(process.hProcess);
+      throw std::runtime_error("disposable maintenance fixture exceeded its bounded timeout");
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(process.hProcess, &code);
+    CloseHandle(process.hProcess);
+    Require(code == 0, "disposable maintenance fixture failed");
+  }
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+  if (argc == 2 && std::string_view(argv[1]).starts_with("--panel-")) {
+    PanelCase(std::string_view(argv[1]).substr(8));
+    return 0;
+  }
   PickerWorkAreaMatrix();
+  MaintenancePanelWorkAreaMatrix();
   ui_thread = GetCurrentThreadId();
   auto controller = std::async(std::launch::async, [] {
     HWND window = nullptr;
@@ -769,6 +1129,7 @@ int main() try {
   controller.get();
   std::cout << "Native picker geometry passed: loading, ordinary, Unicode, running, launch, refresh, long error, empty "
                "and recovery\n";
+  RunPanelCases();
   return 0;
 } catch (const std::exception& error) {
   std::cerr << error.what() << '\n';
