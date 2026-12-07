@@ -76,7 +76,8 @@ void Present(HWND window) {
 }
 
 bool ConfirmedOrdinaryUpdate(const Window& state) {
-  if (!state.preview_valid || !state.options.confirmed_ordinary_update || state.plan.sessions.size() != 1)
+  if (!state.preview_valid || !state.options.reopen_available || !state.options.confirmed_ordinary_update ||
+      state.plan.sessions.size() != 1)
     return false;
   const auto& expected = *state.options.confirmed_ordinary_update;
   const auto& session = state.plan.sessions.front();

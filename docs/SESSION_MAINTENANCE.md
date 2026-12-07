@@ -8,11 +8,19 @@ were not running are never added to a restart plan.
 
 This is an explicitly confirmed operation. Existing game update and recovery
 requests retain their stopped-installation requirement and never close a game
-merely to acquire access. A producer presents the captured sessions, then calls
+merely to acquire access. Normally a producer presents the captured sessions, then calls
 `Reserve` only after the player confirms which sessions will close and whether
 to reopen them. The producer must accept the full plan before an initiating game
 exits. Any change to the session set before reservation requires a refreshed
 confirmation.
+
+A Windows update producer may use `confirmed_ordinary_update` after the player
+has already confirmed that update and automatic reopening. Only a sole ordinary
+session matching the authenticated initiating PID and creation time can reuse
+that confirmation. Reservation still revalidates the complete session set.
+Named sessions, additional sessions, mismatched identities and inspection or
+reservation failures retain visible review. Refresh never repeats automatic
+acceptance. Explicit restart-all review retains its normal confirmation.
 
 `MaintenanceCoordinator` owns the inventory, reservation, normal close requests,
 stopped-installation callback and sequential restart queue. The producer owns
@@ -28,6 +36,8 @@ installation without reopening. Optional post-install setup must return normally
 with start-the-game guidance when unsupported. A failed apply can still reopen
 through the unchanged original runtime; a committed update never falls back to
 that old runtime's launch code.
+These targets always retain visible review and the manual-start warning, even
+when there is only one ordinary session. Their completed results remain visible.
 
 ## Coordination and failure behavior
 

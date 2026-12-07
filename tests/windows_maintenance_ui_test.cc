@@ -705,7 +705,7 @@ int main(int argc, char** argv) try {
         Require((IsWindowVisible(window) != FALSE) == (mode == "ordinary-explicit-review"),
                 "ordinary inspection did not preserve its initial presentation contract");
         allow_inspection = true;
-        if (mode == "ordinary-auto" || mode == "ordinary-no-reopen") {
+        if (mode == "ordinary-auto") {
           Wait([&] { return !IsWindow(window); }, "successful ordinary update did not close its progress window");
           return;
         }
@@ -735,6 +735,20 @@ int main(int argc, char** argv) try {
           Require(!accepted && !closes && !applies && reserve_attempts == attempts,
                   "refresh silently resubmitted a previously attempted or declined ordinary update");
           Require(IsWindowVisible(window), "refresh hid the explicit session review");
+          if (mode == "ordinary-no-reopen") {
+            const auto reopen = GetDlgItem(window, 205);
+            Require(!IsWindowEnabled(reopen) && SendMessageW(reopen, BM_GETCHECK, 0, 0) == BST_UNCHECKED &&
+                        Text(status).find(L"start the game normally") != std::wstring::npos &&
+                        IsWindowEnabled(action) && Text(action) == L"Close sessions and update",
+                    "ordinary manual-start target skipped its visible warning or explicit confirmation");
+            SendMessageW(action, BM_CLICK, 0, 0);
+            Wait([&] {
+              return IsWindowEnabled(GetDlgItem(window, 207)) &&
+                     Text(status).find(L"The update is installed") != std::wstring::npos;
+            });
+            Require(IsWindowVisible(window) && accepted == 1 && applies == 1 && finalized == 1 && !starts,
+                    "explicit manual-start completion closed its results or reopened the game");
+          }
         }
         PostMessageW(window, WM_CLOSE, 0, 0);
         Wait([&] { return !IsWindow(window); });

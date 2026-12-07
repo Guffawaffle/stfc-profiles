@@ -22,11 +22,12 @@ struct WindowsMaintenanceOptions {
   // A valid update can install without the new runtime's optional reopen host.
   // Failed application may still recover through the original runtime.
   bool reopen_available = true;
-  // Opt in only after the player has already confirmed this update and its
-  // normal reopening choice. The producer must authenticate this initiating
+  // Opt in only after the player has already confirmed this update and automatic
+  // reopening. The producer must authenticate this initiating
   // identity and supply accepted/apply/restart callbacks. Only the matching
   // sole ordinary session can skip review; reservation still revalidates it.
-  // All other plans and failures require the visible, explicit review flow.
+  // Unavailable automatic reopening, other plans and failures retain visible
+  // review; a manual-start target never skips its warning and confirmation.
   std::optional<WindowsMaintenanceInitiatingSession> confirmed_ordinary_update;
   // Called after explicit confirmation and reservation, before the first close.
   // A failure is terminal; the view never repeats an authenticated READY handoff.
@@ -48,8 +49,10 @@ struct WindowsMaintenanceResult {
   MaintenancePlan plan;
 };
 
-// Blocking view. Opening it inspects sessions only; no game closes before the
-// player confirms the displayed plan. Artwork remains owned by its module.
+// Blocking view. Normally opening it inspects sessions until the player confirms
+// the displayed plan. An eligible confirmed_ordinary_update can reuse the prior
+// update-and-reopen confirmation. Both paths reserve and revalidate before any
+// close. Artwork remains owned by its module.
 WindowsMaintenanceResult ShowWindowsMaintenance(const std::filesystem::path& root,
                                                 const std::filesystem::path& game_directory,
                                                 const WindowsMaintenanceOptions& options = {});
