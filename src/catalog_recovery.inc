@@ -30,6 +30,17 @@ std::string RecoveryFileObservation(const fs::path& file)
   if (!input.eof()) Fail("read_failed", "Recovery bytes changed or could not be read.");
   return Hash(digest + ":" + std::to_string(total));
 }
+template<class Tick> std::string RecoveryTickText(Tick ticks)
+{
+  // libc++ file_clock can use signed 128-bit ticks. Keep every decimal digit
+  // without narrowing, including the minimum negative value.
+  const bool negative=ticks<0;std::string text;
+  do {
+    auto digit=static_cast<int>(ticks%10);if(digit<0)digit=-digit;
+    text.push_back(static_cast<char>('0'+digit));ticks/=10;
+  }while(ticks!=0);
+  if(negative)text.push_back('-');std::reverse(text.begin(),text.end());return text;
+}
 std::string RecoveryRevision(const fs::path& directory)
 {
   if (!fs::is_directory(fs::symlink_status(directory))) return RecoveryFileObservation(directory);
@@ -39,7 +50,7 @@ std::string RecoveryRevision(const fs::path& directory)
     Plain(item.path(), item.is_directory());
     const auto name = Utf8(item.path().filename());
     auto value = name + (item.is_directory() ? ":directory:" : ":file:")
-        + std::to_string(fs::last_write_time(item.path()).time_since_epoch().count());
+        + RecoveryTickText(fs::last_write_time(item.path()).time_since_epoch().count());
     if (!item.is_directory()) {
       if (fs::hard_link_count(item.path()) != 1) Fail("invalid_path", "Recovery cannot modify linked files.");
       value += ":" + std::to_string(fs::file_size(item.path()));
