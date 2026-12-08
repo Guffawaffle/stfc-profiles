@@ -88,7 +88,7 @@ struct Window {
   std::unique_ptr<WindowsMaintenancePanelOptions> maintenance;
   std::unique_ptr<windows_ui::MaintenancePanel> panel;
   std::unique_ptr<WindowsMaintenancePresentation> presentation;
-  bool mod_selected = false, close_requested = false;
+  bool mod_selected = false, close_requested = false, presentation_registered = false, pending_mod_reveal = false;
 };
 int PageOffset(const Window& state) { return state.maintenance ? 36 : 0; }
 bool ProfileInput(const Window& state) { return !state.mod_selected && (!state.panel || !state.panel->Busy()); }
@@ -114,7 +114,10 @@ void Layout(HWND window, Window& state) {
   SetDlgItemTextW(window, status_label, layout.dense ? L"STATUS" : L"SESSION DETAILS");
   place(progress, layout.progress);
   place(refresh, layout.refresh, Font::Strong);
-  place(repair, {layout.refresh.x + layout.refresh.width + 12, layout.refresh.y, 96, layout.refresh.height}, Font::Strong);
+  const int repair_left = layout.refresh.x + layout.refresh.width + 12;
+  place(repair, {repair_left, layout.refresh.y, layout.primary.x - repair_left - 12, layout.refresh.height},
+        layout.dense ? Font::Small : Font::Strong);
+  SetDlgItemTextW(window, repair, layout.dense ? L"Repair profiles" : L"Find or repair a profile");
   place(play, layout.primary, Font::Strong);
   place(installation, layout.installation, Font::Small);
   if (state.maintenance) {
@@ -360,16 +363,20 @@ void SyncPages(HWND window, Window& state) {
   InvalidateRect(window, nullptr, TRUE);
 }
 void RegisterMaintenance(HWND window, Window& state) {
-  if (!state.maintenance || state.presentation) return;
-  auto presentation = std::make_unique<WindowsMaintenancePresentation>(state.game, "repair");
-  if (presentation->Existing()) return;
-  state.presentation = std::move(presentation);
-  // Register the reveal route without starting discovery. An external Recover
-  // request can select the tab even before its first ordinary click.
-  state.presentation->Attach(window, [window, &state] { SelectMod(window, state, true); });
+  if (!state.presentation || state.presentation_registered) return;
+  // One top-level view owns this installation. Its repair alias selects Mod;
+  // ordinary launcher requests only reveal the current page and pending work.
+  state.presentation->Attach(window, [window, &state] { FitLayout(window, state); Layout(window, state); }, {},
+                            [window, &state] { SelectMod(window, state, true); });
+  state.presentation_registered = true;
 }
 void SelectMod(HWND window, Window& state, bool reveal) {
-  if (!state.maintenance || (!reveal && (state.busy || (state.panel && state.panel->Busy())))) return;
+  if (!state.maintenance || state.close_requested) return;
+  if (state.busy) {
+    state.pending_mod_reveal |= reveal;
+    return;
+  }
+  if (!reveal && state.panel && state.panel->Busy()) return;
   RegisterMaintenance(window, state);
   if (!state.presentation) { Text(window, L"The existing maintenance window was shown."); return; }
   if (!state.panel) {
@@ -497,13 +504,19 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         Text(window, Wide(state->error));
       }
       SyncPages(window, *state);
+      if (!state->busy && std::exchange(state->pending_mod_reveal, false))
+        SelectMod(window, *state, true);
       if (state->close_requested && (!state->panel || !state->panel->Busy())) DestroyWindow(window);
       return 0;
     }
     if (state && message == WM_COMMAND && state->maintenance) {
       if (LOWORD(wparam) == mod_tab) { SelectMod(window, *state); return 0; }
       if (LOWORD(wparam) == profiles_tab) {
-        if (!state->busy && (!state->panel || !state->panel->Busy())) { state->mod_selected = false; SyncPages(window, *state); }
+        if (!state->busy && (!state->panel || !state->panel->Busy())) {
+          state->mod_selected = false;
+          SyncPages(window, *state);
+          if (!state->ready) Begin(window, *state, {{"operation", "launcher-state"}});
+        }
         return 0;
       }
       if (state->mod_selected && LOWORD(wparam) >= profiles && LOWORD(wparam) <= installation) return 0;
@@ -583,11 +596,20 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
 void ShowWindowsLauncher(const std::filesystem::path& game_directory,
                          std::function<std::unique_ptr<LauncherAdmission>()> admit_launch,
                          const WindowsLauncherAppearance& appearance,
-                         const WindowsMaintenancePanelOptions* maintenance) {
+                         const WindowsMaintenancePanelOptions* maintenance, WindowsLauncherPage initial_page) {
   if (!game_directory.is_absolute() || !admit_launch)
     throw std::invalid_argument("The launcher requires an explicit installation and runtime admission.");
   if (maintenance && !maintenance->inspect)
     throw std::invalid_argument("The optional maintenance page requires an inspection producer.");
+  if (initial_page == WindowsLauncherPage::Mod && !maintenance)
+    throw std::invalid_argument("The Mod page requires a maintenance producer.");
+  auto presentation = std::make_unique<WindowsMaintenancePresentation>(
+      game_directory, "launcher", maintenance ? "repair" : "");
+  if (presentation->Existing()) {
+    if (initial_page == WindowsLauncherPage::Mod)
+      (void)ShowExistingWindowsMaintenanceView(game_directory, "repair");
+    return;
+  }
   windows_ui::ThreadDpiScope dpi_scope;
   INITCOMMONCONTROLSEX common{sizeof(common), ICC_PROGRESS_CLASS};
   InitCommonControlsEx(&common);
@@ -595,6 +617,7 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
   state.game = game_directory;
   state.admit = std::move(admit_launch);
   state.appearance = appearance;
+  state.presentation = std::move(presentation);
   if (maintenance) state.maintenance = std::make_unique<WindowsMaintenancePanelOptions>(*maintenance);
   if (!appearance.app_user_model_id.empty())
     (void)SetCurrentProcessExplicitAppUserModelID(appearance.app_user_model_id.c_str());
@@ -632,7 +655,7 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
       return state.theme.Control(window, kind, text, id, style, {0, 0, 1, 1}, font, card);
     };
     if (state.maintenance) {
-      control(L"BUTTON", L"Profiles", profiles_tab, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);
+      control(L"BUTTON", L"Play", profiles_tab, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);
       control(L"BUTTON", L"Mod", mod_tab, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);
     }
     state.theme.Muted(control(L"STATIC", L"LAUNCH PROFILE", profiles_label, 0, Font::Small));
@@ -650,14 +673,18 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
     SendMessageW(rail, PBM_SETBARCOLOR, 0, state.theme.accent);
     SendMessageW(rail, PBM_SETBKCOLOR, 0, state.theme.field);
     control(L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP);
-    control(L"BUTTON", L"Repair", repair, BS_OWNERDRAW | WS_TABSTOP);
+    control(L"BUTTON", L"Find or repair a profile", repair, BS_OWNERDRAW | WS_TABSTOP);
     control(L"BUTTON", L"Play", play, BS_OWNERDRAW | WS_TABSTOP);
     state.theme.Muted(
         control(L"EDIT", game_directory.c_str(), installation, ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, Font::Small));
     Layout(window, state);
     RegisterMaintenance(window, state);
-    ShowWindow(window, SW_SHOWNORMAL);
-    Begin(window, state, {{"operation", "launcher-state"}});
+    if (initial_page == WindowsLauncherPage::Mod)
+      SelectMod(window, state);
+    else
+      Begin(window, state, {{"operation", "launcher-state"}});
+    if (!state.presentation->Present())
+      throw std::runtime_error("The launcher could not be made visible.");
     if (!SetTimer(window, observation_timer, 1000, nullptr))
       throw std::runtime_error("The profile session observer could not start.");
     MSG message{};

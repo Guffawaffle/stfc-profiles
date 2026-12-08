@@ -252,7 +252,7 @@ void CopyableInstallationFooter(HWND window) {
   GetClassNameW(path, kind, 32);
   const auto style = GetWindowLongPtrW(path, GWL_STYLE);
   Require(std::wstring_view(kind) == L"Edit" && (style & ES_READONLY) && (style & ES_AUTOHSCROLL) &&
-              (style & WS_TABSTOP) && Text(path) == L"C:/fixture/game",
+              (style & WS_TABSTOP) && Text(path) == std::filesystem::path(expected_game).native(),
           "picker installation footer is not a copyable read-only native text field");
   Require(GetNextDlgTabItem(window, primary, FALSE) == path,
           "picker installation footer does not follow the primary action in Tab order");
@@ -795,18 +795,23 @@ void Confirmation(const wchar_t* title, bool accept) {
 struct DisposableGame {
   std::filesystem::path path;
   DisposableGame() {
+    static std::atomic_uint next = 0;
     wchar_t temp[MAX_PATH + 1]{};
     Require(GetTempPathW(MAX_PATH, temp) != 0, "temporary fixture directory unavailable");
-    path = std::filesystem::path(temp) / (L"stfc-profiles-panel-" + std::to_wstring(GetCurrentProcessId()));
+    path = std::filesystem::path(temp) / (L"stfc-profiles-panel-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                         std::to_wstring(next.fetch_add(1)));
     Require(std::filesystem::create_directory(path), "disposable fixture directory already exists");
   }
   ~DisposableGame() { std::error_code ignored; std::filesystem::remove(path, ignored); }
 };
 struct ProducerFixture {
   std::atomic_int inspections = 0, installations = 0, restorations = 0, active = 0;
+  std::atomic_int secondary_calls = 0;
   std::atomic_bool offline = false, fail = false, held = false, release = false, cancelled = false;
   std::atomic_bool hold_inspection = false, inspection_waiting = false, release_inspection = false;
   std::atomic_bool observed_prereleases = false;
+  bool secondary_available = false, recommended = true, secondary_confirmation = true, fail_install = false;
+  std::atomic_bool needs_reopen = false;
   std::string installed_key;
   struct Call {
     ProducerFixture& owner;
@@ -839,11 +844,17 @@ struct ProducerFixture {
                                  : "Verified fixture inspection";
       snapshot.backup_key = "opaque-backup";
       snapshot.backup_confirmation = "Restore the disposable fixture backup?";
+      if (secondary_available) {
+        snapshot.secondary_action_label = needs_reopen ? "Reopen games" : "Fix shortcuts";
+        snapshot.secondary_action_key = needs_reopen ? "reopen-key" : "shortcuts-key";
+        if (secondary_confirmation && !needs_reopen)
+          snapshot.secondary_action_confirmation = "Repair the fixture shortcuts?";
+      }
       if (!offline) {
         snapshot.choices.push_back({"recent-key", "Recent fixture", "Recent release notes\r\n" + LongError(), "Install recent",
                                     "Install the recent fixture?", false});
         snapshot.choices.push_back({"recommended-key", "Recommended fixture", "Recommended release notes",
-                                    "Install recommended", "Install the recommended fixture?", true});
+                                    "Install recommended", "Install the recommended fixture?", recommended});
         if (request.include_prereleases)
           snapshot.choices.push_back({"prerelease-key", "Prerelease fixture", "Prerelease release notes",
                                       "Install prerelease", "Install the prerelease fixture?", false});
@@ -854,6 +865,10 @@ struct ProducerFixture {
       Call call(*this);
       installed_key = choice.key;
       ++installations;
+      if (fail_install) {
+        needs_reopen = true;
+        throw std::runtime_error("Fixture install completed; some games need reopening.");
+      }
       if (held) {
         Wait([&] { if (cancel()) cancelled = true; return release.load(); },
              "held maintenance producer was not safely released");
@@ -866,6 +881,13 @@ struct ProducerFixture {
       ++restorations;
       return std::string("Fixture backup restored");
     };
+    if (secondary_available)
+      options.secondary_action = [this](std::string_view key, const std::function<bool()>&) {
+        Call call(*this);
+        Require(key == (needs_reopen ? "reopen-key" : "shortcuts-key"), "secondary action lost its opaque key");
+        ++secondary_calls;
+        return std::string("Fixture secondary action completed");
+      };
     return options;
   }
 };
@@ -1199,6 +1221,9 @@ void CloseRecoveryDialogs() {
   }
 }
 void RecoveryCase(std::string_view mode) {
+  DisposableGame game;
+  const auto utf8 = game.path.u8string();
+  expected_game.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
   ui_thread = GetCurrentThreadId();
   allow_inspection = true;
   recovery_diagnostic_only = mode == "diagnostic";
@@ -1220,7 +1245,7 @@ void RecoveryCase(std::string_view mode) {
       const auto geometry = Bounds(window);
       const auto repair = GetDlgItem(window, 115);
       Require(IsWindowVisible(repair) && IsWindowEnabled(repair) &&
-                  Text(repair) == L"Repair",
+                  Text(repair) == L"Find or repair a profile",
               "native Repair entry is missing or inaccessible");
       FitsCurrentWorkArea(window, {103, 106, 112, 115});
       PostMessageW(window, WM_COMMAND, MAKEWPARAM(115, BN_CLICKED),
@@ -1356,7 +1381,7 @@ void RecoveryCase(std::string_view mode) {
       throw;
     }
   });
-  stfc::profiles::ShowWindowsLauncher(L"C:/fixture/game", [] {
+  stfc::profiles::ShowWindowsLauncher(game.path, [] {
     ++admissions;
     throw std::runtime_error(
         "Recovery fixture unexpectedly entered game launch admission.");
@@ -1366,10 +1391,13 @@ void RecoveryCase(std::string_view mode) {
   std::cout << "Native User32 profile recovery case passed: " << mode << '\n';
 }
 void SessionRecoveryCase(std::string_view mode) {
+  DisposableGame game;
+  const auto utf8 = game.path.u8string();
+  expected_game.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
   ui_thread = GetCurrentThreadId();
   allow_inspection = true;
   const bool dismiss = mode == "dismiss";
-  panel_session_fixture::Reset(dismiss);
+  panel_session_fixture::Reset(dismiss, game.path);
   auto controller = std::async(std::launch::async, [dismiss] {
     HWND window = nullptr;
     try {
@@ -1448,9 +1476,8 @@ void SessionRecoveryCase(std::string_view mode) {
         HWND error = nullptr;
         Wait([&] {
           error = NamedFixtureWindow(L"#32770", L"STFC Profiles repair");
-          return error && RecoveryAcknowledgement(error) && RecoveryTextContains(error, L"Some sessions could not reopen:")
-                 && RecoveryTextContains(error, L"Fixture stopped profile: Fixture runtime admission refused this stopped member.")
-                 && RecoveryTextContains(error, L"Running sessions will not be duplicated.");
+          return error && RecoveryAcknowledgement(error) && RecoveryTextContains(error, L"Some games couldn't reopen.")
+                 && RecoveryTextContains(error, L"Fixture stopped profile: Fixture runtime admission refused this stopped member.");
         }, "per-row restart failure was silently treated as successful recovery");
         Require(panel_session_fixture::reviews == 1 && panel_session_fixture::reservations == 1
                     && panel_session_fixture::restarts == 1 && panel_session_fixture::releases == 1
@@ -1460,7 +1487,7 @@ void SessionRecoveryCase(std::string_view mode) {
           std::lock_guard lock(panel_session_fixture::state_mutex);
           const auto& plan = panel_session_fixture::final_plan;
           Require(panel_session_fixture::selected_id == panel_session_fixture::intent_id && plan.sessions.size() == 2
-                      && plan.sessions.at(0).phase == "restarted"
+                      && plan.sessions.at(0).phase == "ready"
                       && plan.sessions.at(0).restarted_process_id == 4242
                       && plan.sessions.at(0).restarted_started == 42001
                       && plan.sessions.at(1).phase == "restart-failed"
@@ -1484,7 +1511,7 @@ void SessionRecoveryCase(std::string_view mode) {
       throw;
     }
   });
-  stfc::profiles::ShowWindowsLauncher(L"C:/fixture/game", [] {
+  stfc::profiles::ShowWindowsLauncher(game.path, [] {
     ++admissions;
     throw std::runtime_error("Session recovery fixture unexpectedly attempted a real game launch.");
     return std::unique_ptr<stfc::profiles::LauncherAdmission>{};
@@ -1492,14 +1519,154 @@ void SessionRecoveryCase(std::string_view mode) {
   controller.get();
   std::cout << "Native saved-session recovery case passed: " << mode << '\n';
 }
+
+void DirectSessionRecoveryCase() {
+  DisposableGame game;
+  panel_session_fixture::Reset(false, game.path);
+  auto controller = std::async(std::launch::async, [&] {
+    HWND review = nullptr;
+    try {
+      review = RecoveryDialog(L"Reopen games");
+      const auto rows = Text(GetDlgItem(review, 1102));
+      Require(rows.find(L"Fixture already reopened — Already running") != std::wstring::npos &&
+                  rows.find(L"Fixture stopped profile — Will reopen") != std::wstring::npos,
+              "Direct review did not distinguish running games from the games it will reopen.");
+      Require(LOWORD(SendMessageW(review, DM_GETDEFID, 0, 0)) == IDCANCEL &&
+                  panel_session_fixture::reservations == 0 && panel_session_fixture::restarts == 0,
+              "Direct review started without consent or made Reopen the default action.");
+      Require(stfc::profiles::ShowExistingWindowsMaintenance(game.path),
+              "Opening the window again could not reveal the active review.");
+      PostMessageW(review, WM_COMMAND, IDOK, 0);
+    } catch (...) {
+      if (review)
+        PostMessageW(review, WM_COMMAND, IDCANCEL, 0);
+      throw;
+    }
+  });
+  const auto result = stfc::profiles::ShowWindowsInterruptedReopen(game.path, panel_session_fixture::intent_id);
+  controller.get();
+  Require(result.starts_with("1 of 2 games are running.") && panel_session_fixture::reviews == 1 &&
+              panel_session_fixture::reservations == 1 && panel_session_fixture::restarts == 1 &&
+              panel_session_fixture::releases == 1 && panel_session_fixture::closes == 0 &&
+              panel_session_fixture::applies == 0,
+          "Direct review lost its partial result or used more than reopen-only authority.");
+  std::cout << "Native direct reopen review kept the running game and reported the failed reopen\n";
+}
+void ConsolidatedCase() {
+  using namespace stfc::profiles;
+  DisposableGame game, other_game;
+  const auto utf8 = game.path.u8string();
+  expected_game.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+  allow_inspection = true;
+  ui_thread = GetCurrentThreadId();
+  ProducerFixture producer;
+  producer.secondary_available = true;
+  producer.recommended = false;
+  auto options = producer.Options();
+  options.show_restore_button = false;
+  options.require_explicit_choice = true;
+  const auto never_admit = [] {
+    ++admissions;
+    throw std::runtime_error("Consolidated maintenance entered game launch admission.");
+    return std::unique_ptr<LauncherAdmission>{};
+  };
+  auto controller = std::async(std::launch::async, [&] {
+    HWND window = nullptr;
+    try {
+      HWND panel = nullptr;
+      Wait([&] { window = FixtureWindow(); panel = window ? EmbeddedPanel(window) : nullptr;
+                 return panel && IsWindowVisible(panel) && GetDlgItem(panel, 503); },
+           "initial Mod page was not selected");
+      PanelReady(panel);
+      const auto geometry = Bounds(window);
+      Require(Text(GetDlgItem(window, 113)) == L"Play" && Text(GetDlgItem(window, 114)) == L"Mod",
+              "consolidated navigation does not use Play and Mod");
+      Require(requests == 0 && admissions == 0 && launches == 0,
+              "initial Mod opened profile discovery or launch admission");
+      Require(SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == CB_ERR &&
+                  !IsWindowEnabled(GetDlgItem(panel, 507)),
+              "unrecommended version was implicitly selected");
+      SendMessageW(panel, WM_COMMAND, 507, 0);
+      Require(producer.installations == 0, "empty version selection reached the installation producer");
+      Require(IsWindowVisible(GetDlgItem(panel, 509)) && Text(GetDlgItem(panel, 509)) == L"Fix shortcuts",
+              "fixed secondary action did not replace the legacy restore button");
+      ShowWindowsLauncher(game.path, never_admit, {}, &options);
+      Require(FixtureWindow() == window && IsWindowVisible(panel),
+              "repeat Play opened another window or interrupted the Mod page");
+      ShowWindowsLauncher(game.path, never_admit, {}, &options, WindowsLauncherPage::Mod);
+      ShowWindowsMaintenancePanel(game.path, options);
+      Require(FixtureWindow() == window && !NamedFixtureWindow(L"STFCProfilesMaintenancePanelV1"),
+              "repeat Mod or legacy repair opened a competing view");
+      Require(!ShowExistingWindowsMaintenanceView(other_game.path, "launcher") &&
+                  !ShowExistingWindowsMaintenanceView(other_game.path, "repair"),
+              "another physical installation matched this launcher's reveal aliases");
+      WindowsMaintenancePresentation other(other_game.path, "launcher", "repair");
+      Require(!other.Existing(), "another physical installation reused this launcher's gate");
+      PanelUnshifted(window, geometry);
+
+      PostMessageW(panel, WM_COMMAND, 509, 0);
+      Confirmation(L"Confirm action", false);
+      Require(producer.secondary_calls == 0 && producer.restorations == 0,
+              "declined secondary confirmation executed an action");
+      PostMessageW(panel, WM_COMMAND, 509, 0);
+      Confirmation(L"Confirm action", true);
+      Wait([&] { return producer.secondary_calls == 1; });
+      PanelReady(panel);
+      Require(Text(GetDlgItem(panel, 505)).starts_with(L"Fixture secondary action completed"),
+              "completed operation outcome was hidden after installation details");
+      PanelUnshifted(window, geometry);
+
+      PanelSelect(panel, 0);
+      producer.offline = true;
+      producer.fail_install = true;
+      PostMessageW(panel, WM_COMMAND, 507, 0);
+      Confirmation(L"Confirm installation", true);
+      Wait([&] { return producer.installations == 1 && producer.needs_reopen; });
+      PanelReady(panel);
+      Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0 &&
+                  IsWindowEnabled(GetDlgItem(panel, 509)) && Text(GetDlgItem(panel, 509)) == L"Reopen games" &&
+                  Text(GetDlgItem(panel, 505)).starts_with(L"Fixture install completed; some games need reopening."),
+              "operation exception or offline history hid the freshly inspected recovery action");
+      PostMessageW(panel, WM_COMMAND, 509, 0);
+      Wait([&] { return producer.secondary_calls == 2; });
+      PanelReady(panel);
+      Require(producer.restorations == 0 && producer.installations == 1,
+              "one-click recovery executed a legacy restore or repeated installation");
+      PanelUnshifted(window, geometry);
+
+      reply_mode = 1;
+      SendMessageW(window, WM_COMMAND, 113, 0);
+      Wait([&] { return !IsWindowVisible(panel) && IsWindowEnabled(GetDlgItem(window, 106)) &&
+                        Text(GetDlgItem(window, 107)).find(L"Long picker diagnostic") != std::wstring::npos; },
+           "Play did not expose the catalog failure");
+      Require(IsWindowEnabled(GetDlgItem(window, 115)) && Text(GetDlgItem(window, 115)) == L"Find or repair a profile",
+              "profile recovery is unavailable after catalog discovery fails");
+      ShowWindowsLauncher(game.path, never_admit, {}, &options, WindowsLauncherPage::Mod);
+      Require(IsWindowVisible(panel), "Mod entry did not select the existing launcher from Play");
+      PanelUnshifted(window, geometry);
+      Require(admissions == 0 && launches == 0, "maintenance navigation launched a game");
+      PostMessageW(window, WM_CLOSE, 0, 0);
+    } catch (...) {
+      CloseFixture(window, producer);
+      throw;
+    }
+  });
+  ShowWindowsLauncher(game.path, never_admit, {}, &options, WindowsLauncherPage::Mod);
+  controller.get();
+  Require(!ShowExistingWindowsMaintenanceView(game.path, "launcher") &&
+              !ShowExistingWindowsMaintenanceView(game.path, "repair"),
+          "closed consolidated launcher left a reveal alias active");
+  std::cout << "Consolidated launcher: initial Mod, single view, aliases, offline recovery, consent and catalog failure passed\n";
+}
 void RunPanelCases() {
   wchar_t executable[32768]{};
   Require(GetModuleFileNameW(nullptr, executable, 32768) != 0,
           "fixture executable unavailable");
   for (const auto *mode :
-       {L"controls", L"busy", L"offline", L"standalone", L"prereleases", L"prereleases-standalone", L"recovery-cancel",
+       {L"consolidated", L"controls", L"busy", L"offline", L"standalone", L"prereleases", L"prereleases-standalone", L"recovery-cancel",
         L"recovery-diagnostic", L"recovery-slow", L"recovery-keep-no",
-        L"recovery-keep-yes", L"recovery-stale", L"recovery-session-failure", L"recovery-session-dismiss"}) {
+        L"recovery-keep-yes", L"recovery-stale", L"recovery-session-failure", L"recovery-session-dismiss",
+        L"recovery-session-direct"}) {
     const auto prefix = std::wstring_view(mode).starts_with(L"recovery-")
                             ? L" --"
                             : L" --panel-";
@@ -1530,16 +1697,22 @@ void RunPanelCases() {
 int main(int argc, char** argv) try {
   if (argc == 2 && std::string_view(argv[1]).starts_with("--recovery-")) {
     const auto mode = std::string_view(argv[1]).substr(11);
-    if (mode.starts_with("session-")) SessionRecoveryCase(mode.substr(8));
+    if (mode == "session-direct") DirectSessionRecoveryCase();
+    else if (mode.starts_with("session-")) SessionRecoveryCase(mode.substr(8));
     else RecoveryCase(mode);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]).starts_with("--panel-")) {
-    PanelCase(std::string_view(argv[1]).substr(8));
+    const auto mode = std::string_view(argv[1]).substr(8);
+    if (mode == "consolidated") ConsolidatedCase();
+    else PanelCase(mode);
     return 0;
   }
   PickerWorkAreaMatrix();
   MaintenancePanelWorkAreaMatrix();
+  DisposableGame game;
+  const auto utf8 = game.path.u8string();
+  expected_game.assign(reinterpret_cast<const char*>(utf8.data()), utf8.size());
   ui_thread = GetCurrentThreadId();
   auto controller = std::async(std::launch::async, [] {
     HWND window = nullptr;
@@ -1662,7 +1835,7 @@ int main(int argc, char** argv) try {
       throw;
     }
   });
-  stfc::profiles::ShowWindowsLauncher(L"C:/fixture/game", [] {
+  stfc::profiles::ShowWindowsLauncher(game.path, [] {
     Require(GetCurrentThreadId() != ui_thread.load(), "admission ran on the UI thread");
     ++admissions;
     return std::make_unique<Admission>();

@@ -18,6 +18,9 @@ struct WindowsMaintenancePanelChoice {
 struct WindowsMaintenancePanelSnapshot {
   std::string installed, details, backup_key, backup_confirmation;
   std::vector<WindowsMaintenancePanelChoice> choices;
+  // A fixed secondary action remains reachable even without online choices.
+  // Keys are opaque; the producer re-inspects any authority and owns consent.
+  std::string secondary_action_label, secondary_action_key, secondary_action_confirmation;
 };
 struct WindowsMaintenancePanelRequest {
   bool include_prereleases = false;
@@ -34,6 +37,11 @@ struct WindowsMaintenancePanelOptions {
       inspect;
   std::function<std::string(const WindowsMaintenancePanelChoice &, const std::function<bool()> &)> install;
   std::function<std::string(std::string_view)> restore;
+  // Composed launchers can put named backups in the version picker and reserve
+  // this same footer slot for a producer-owned recovery action instead.
+  bool show_restore_button = true;
+  bool require_explicit_choice = false;
+  std::function<std::string(std::string_view, const std::function<bool()> &)> secondary_action;
 };
 
 // Blocking standalone view using the same panel as the optional launcher page.

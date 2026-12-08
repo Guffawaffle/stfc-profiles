@@ -19,16 +19,18 @@ inline constexpr char intent_id[] = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 inline constexpr char intent_bytes[] = "synthetic unreadable intent bytes: preserve exactly";
 inline std::mutex state_mutex;
 inline std::string selected_id, active_bytes, retained_bytes;
+inline std::filesystem::path expected_game;
 inline stfc::profiles::MaintenancePlan final_plan;
 inline void Require(bool value, const char* message) {
   if (!value) throw std::runtime_error(message);
 }
-inline void Reset(bool unreadable) {
+inline void Reset(bool unreadable, const std::filesystem::path& game) {
   enabled = true; corrupt = unreadable; reserved = false;
   inspections = 0; reviews = 0; reservations = 0; restarts = 0;
   releases = 0; dismissals = 0; closes = 0; applies = 0;
   std::lock_guard lock(state_mutex);
   selected_id.clear(); active_bytes = intent_bytes; retained_bytes.clear(); final_plan = {};
+  expected_game = game;
 }
 inline void Select(std::string_view id) {
   Require(enabled && id == intent_id, "Recovery selected a different synthetic intent.");
@@ -54,7 +56,7 @@ MaintenanceCoordinator::MaintenanceCoordinator(const std::filesystem::path& root
     : impl_(std::make_unique<Impl>()) {
   if (!panel_session_fixture::enabled)
     throw std::runtime_error("The panel fixture unexpectedly entered session coordination.");
-  panel_session_fixture::Require(root == DefaultCatalogRoot() && game == L"C:/fixture/game",
+  panel_session_fixture::Require(root == DefaultCatalogRoot() && game == panel_session_fixture::expected_game,
                                 "Session recovery selected a real or unintended installation.");
   impl_->plan.game_directory = game;
   impl_->plan.physical_identity = "fixture-installation";
@@ -77,7 +79,7 @@ void MaintenanceCoordinator::ReviewInterruptedReopen(std::string_view id) {
   impl_->reviewed = true;
   impl_->plan.recovery_id = std::string(id);
   MaintenanceSession successful, stopped;
-  successful.label = "Fixture already reopened"; successful.phase = "restarted";
+  successful.label = "Fixture already reopened"; successful.phase = "ready";
   successful.restarted_process_id = 4242; successful.restarted_started = 42001;
   stopped.label = "Fixture stopped profile"; stopped.phase = "stopped";
   impl_->plan.sessions = {successful, stopped};

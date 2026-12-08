@@ -874,13 +874,15 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
 
 struct WindowsMaintenancePresentation::Impl {
   std::unique_ptr<PresentationDirectory> observation;
-  std::unique_ptr<ViewGate> gate;
-  std::string kind;
+  std::unique_ptr<ViewGate> gate, alias_gate;
+  std::string kind, alias;
   HWND window = nullptr;
   DWORD thread = GetCurrentThreadId();
   bool existing = false, reported = false;
-  std::function<void()> refit, presented;
-  bool Show(bool recover) {
+  std::function<void()> refit, presented, alias_reveal;
+  bool Show(bool recover, bool via_alias = false) {
+    if (via_alias && alias_reveal)
+      alias_reveal();
     if (!window || GetCurrentThreadId() != thread || !PresentWindow(window, recover, refit))
       return false;
     if (!reported) {
@@ -893,11 +895,13 @@ struct WindowsMaintenancePresentation::Impl {
 };
 
 WindowsMaintenancePresentation::WindowsMaintenancePresentation(const std::filesystem::path& game_directory,
-                                                               std::string_view kind)
+                                                               std::string_view kind, std::string_view reveal_alias)
     : impl_(std::make_unique<Impl>()) {
-  if (!ViewKind(kind) || !game_directory.is_absolute())
+  if (!ViewKind(kind) || (!reveal_alias.empty() && (!ViewKind(reveal_alias) || reveal_alias == kind)) ||
+      !game_directory.is_absolute())
     throw std::invalid_argument("A maintenance view needs an explicit installation and a supported view kind.");
   impl_->kind = kind;
+  impl_->alias = reveal_alias;
   impl_->observation = std::make_unique<PresentationDirectory>(game_directory);
   const auto& physical_identity = impl_->observation->identity;
   if (Reveal(physical_identity, kind)) {
@@ -916,6 +920,24 @@ WindowsMaintenancePresentation::WindowsMaintenancePresentation(const std::filesy
     throw std::runtime_error("Another maintenance window is starting or is not responding. No new operation was started.");
   }
   impl_->existing = Reveal(physical_identity, kind);
+  if (!impl_->existing && !reveal_alias.empty()) {
+    if (Reveal(physical_identity, reveal_alias)) {
+      impl_->existing = true;
+      return;
+    }
+    impl_->alias_gate = std::make_unique<ViewGate>(physical_identity, reveal_alias);
+    if (!impl_->alias_gate->owned) {
+      for (int attempt = 0; attempt != 20; ++attempt) {
+        if (Reveal(physical_identity, reveal_alias)) {
+          impl_->existing = true;
+          return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      throw std::runtime_error("Another maintenance window is starting or is not responding. No new operation was started.");
+    }
+    impl_->existing = Reveal(physical_identity, reveal_alias);
+  }
 }
 
 WindowsMaintenancePresentation::~WindowsMaintenancePresentation() {
@@ -926,7 +948,7 @@ WindowsMaintenancePresentation::~WindowsMaintenancePresentation() {
 bool WindowsMaintenancePresentation::Existing() const noexcept { return impl_->existing; }
 
 void WindowsMaintenancePresentation::Attach(HWND window, std::function<void()> refit,
-                                            std::function<void()> presented) {
+                                            std::function<void()> presented, std::function<void()> alias_reveal) {
   DWORD pid = 0;
   const auto thread = GetWindowThreadProcessId(window, &pid);
   if (impl_->existing || impl_->window || !window || GetCurrentThreadId() != impl_->thread ||
@@ -934,6 +956,7 @@ void WindowsMaintenancePresentation::Attach(HWND window, std::function<void()> r
     throw std::invalid_argument("The maintenance view must attach its own new UI-thread window exactly once.");
   impl_->refit = std::move(refit);
   impl_->presented = std::move(presented);
+  impl_->alias_reveal = std::move(alias_reveal);
   if (!SetPropW(window, presentation_property, reinterpret_cast<HANDLE>(impl_.get())))
     throw std::runtime_error("The maintenance view's reveal endpoint could not be registered.");
   impl_->window = window;
@@ -959,10 +982,12 @@ bool WindowsMaintenancePresentation::HandleMessage(HWND window, UINT message, WP
     return true;
   RevealRequest request;
   std::memcpy(&request, data->lpData, sizeof(request));
+  const bool via_alias = !impl_->alias.empty() && request.kind[31] == 0 &&
+                         std::string_view(request.kind) == impl_->alias;
   if (request.version == 1 && request.process_id == GetCurrentProcessId() &&
       request.started == ProcessStarted(GetCurrentProcess()) && request.kind[31] == 0 &&
-      std::string_view(request.kind) == impl_->kind &&
-      std::string_view(request.physical_identity, 64) == impl_->observation->identity && impl_->Show(true))
+      (std::string_view(request.kind) == impl_->kind || via_alias) &&
+      std::string_view(request.physical_identity, 64) == impl_->observation->identity && impl_->Show(true, via_alias))
     result = reveal_protocol;
   return true;
 }

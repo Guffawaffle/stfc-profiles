@@ -13,14 +13,18 @@ namespace stfc::profiles {
 // another same-kind view was shown and no new window should be created.
 class WindowsMaintenancePresentation {
 public:
-  WindowsMaintenancePresentation(const std::filesystem::path& game_directory, std::string_view kind);
+  WindowsMaintenancePresentation(const std::filesystem::path& game_directory, std::string_view kind,
+                                 std::string_view reveal_alias = {});
   ~WindowsMaintenancePresentation();
   WindowsMaintenancePresentation(const WindowsMaintenancePresentation&) = delete;
   WindowsMaintenancePresentation& operator=(const WindowsMaintenancePresentation&) = delete;
   bool Existing() const noexcept;
   // Attach after native controls are created, on their owning UI thread. Refit
   // is optional and runs only on explicit reveal; callbacks must not throw.
-  void Attach(HWND window, std::function<void()> refit = {}, std::function<void()> presented = {});
+  // An alias uses the same identity and owned window. Its optional callback can
+  // select a page without creating another view or authorizing an operation.
+  void Attach(HWND window, std::function<void()> refit = {}, std::function<void()> presented = {},
+              std::function<void()> alias_reveal = {});
   // Forward messages from the attached WndProc, including WM_NCDESTROY. A true
   // result means the reveal request was handled; return `result` to Windows.
   bool HandleMessage(HWND window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT& result);

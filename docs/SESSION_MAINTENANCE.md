@@ -112,6 +112,12 @@ that no maintenance owner is active and retains the original file under a
 non-actionable name. Damaged or unauthenticatable data is never treated as a
 command, a default profile selection or permission to terminate a process.
 
+The Windows Mod tab can use `InspectWindowsInterruptedReopen` to show how many
+games from the latest unfinished restart are already open. The **Reopen games**
+action reviews that exact group again, then reopens only the missing games the
+player confirms. Older groups and damaged records remain available for inspection
+through the Play tab's repair action.
+
 ## Producer handoff after an update
 
 Plans use the bounded `stfc-profiles-maintenance/v1` schema. A serialized plan

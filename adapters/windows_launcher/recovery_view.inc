@@ -37,6 +37,8 @@ Json RecoveryCall(HWND owner,Json request)
 }
 struct RecoveryChoiceDialog {
   const std::wstring& heading; const std::wstring& content; const std::vector<std::wstring>& labels;
+  bool reopen_review = false;
+  WindowsMaintenancePresentation* presentation = nullptr;
 };
 INT_PTR CALLBACK RecoveryChoiceProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -51,17 +53,44 @@ INT_PTR CALLBACK RecoveryChoiceProcedure(HWND window, UINT message, WPARAM wpara
       SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE); return child;
     };
     control(L"STATIC", state->content.c_str(), 0, 1100, 18, 14, width-36, 54);
-    const auto choices = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP, 1101, 18, 74, width-36, 250);
-    control(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 1102, 18, 112, width-36, height-180);
-    for (const auto& label : state->labels) {
-      auto first = label.substr(0, label.find(L'\n'));
-      SendMessageW(choices, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(first.c_str()));
+    if (state->reopen_review) {
+      control(L"EDIT", state->labels.front().c_str(), ES_MULTILINE | ES_READONLY | WS_VSCROLL | WS_TABSTOP,
+              1102, 18, 74, width - 36, height - 142);
+    } else {
+      const auto choices = control(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+                                   1101, 18, 74, width - 36, 250);
+      control(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+              1102, 18, 112, width - 36, height - 180);
+      for (const auto& label : state->labels) {
+        auto first = label.substr(0, label.find(L'\n'));
+        SendMessageW(choices, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(first.c_str()));
+      }
+      if (!state->labels.empty()) {
+        SendMessageW(choices, CB_SETCURSEL, 0, 0);
+        SetDlgItemTextW(window, 1102, state->labels.front().c_str());
+      }
     }
-    if (!state->labels.empty()) { SendMessageW(choices, CB_SETCURSEL, 0, 0); SetDlgItemTextW(window, 1102, state->labels.front().c_str()); }
-    control(L"BUTTON", L"Continue", BS_DEFPUSHBUTTON | WS_TABSTOP, IDOK, width-214, height-46, 92, 30);
-    control(L"BUTTON", L"Close", BS_PUSHBUTTON | WS_TABSTOP, IDCANCEL, width-110, height-46, 92, 30);
+    control(L"BUTTON", state->reopen_review ? L"Reopen" : L"Continue",
+            (state->reopen_review ? BS_PUSHBUTTON : BS_DEFPUSHBUTTON) | WS_TABSTOP, IDOK, width-214, height-46, 92, 30);
+    control(L"BUTTON", L"Close", (state->reopen_review ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON) | WS_TABSTOP,
+            IDCANCEL, width-110, height-46, 92, 30);
+    if (state->reopen_review)
+      SendMessageW(window, DM_SETDEFID, IDCANCEL, 0);
     EnableWindow(GetDlgItem(window, IDOK), !state->labels.empty());
+    if (state->presentation) {
+      try {
+        state->presentation->Attach(window);
+        if (!state->presentation->Present()) EndDialog(window, -1);
+      } catch (...) { EndDialog(window, -1); }
+    }
     return TRUE;
+  }
+  if (state && state->presentation) {
+    LRESULT result = 0;
+    if (state->presentation->HandleMessage(window, message, wparam, lparam, result)) {
+      SetWindowLongPtrW(window, DWLP_MSGRESULT, result);
+      return TRUE;
+    }
   }
   if (message == WM_COMMAND && state) {
     if (LOWORD(wparam) == 1101 && HIWORD(wparam) == CBN_SELCHANGE) {
@@ -69,21 +98,24 @@ INT_PTR CALLBACK RecoveryChoiceProcedure(HWND window, UINT message, WPARAM wpara
       if (selected >= 0 && static_cast<size_t>(selected) < state->labels.size()) SetDlgItemTextW(window, 1102, state->labels[selected].c_str());
       return TRUE;
     }
-    if (LOWORD(wparam) == IDOK) { EndDialog(window, 1000 + SendDlgItemMessageW(window, 1101, CB_GETCURSEL, 0, 0)); return TRUE; }
+    if (LOWORD(wparam) == IDOK) {
+      EndDialog(window, state->reopen_review ? 1000 : 1000 + SendDlgItemMessageW(window, 1101, CB_GETCURSEL, 0, 0));
+      return TRUE;
+    }
     if (LOWORD(wparam) == IDCANCEL) { EndDialog(window, IDCANCEL); return TRUE; }
   }
   if (message == WM_CLOSE) { EndDialog(window, IDCANCEL); return TRUE; }
   return FALSE;
 }
 int RecoveryChoose(HWND owner, const std::wstring& heading, const std::wstring& content,
-                   const std::vector<std::wstring>& labels)
+                   const std::vector<std::wstring>& labels, WindowsMaintenancePresentation* presentation = nullptr)
 {
   // User32-only modal controls also work in an unmanifested rundll32 host.
   // Importing TaskDialogIndirect would require a separate v6 activation contract.
   struct alignas(DWORD) Template { DLGTEMPLATE dialog; WORD menu = 0, window_class = 0, title = 0; } resource{};
   resource.dialog.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER;
   resource.dialog.cx = 340; resource.dialog.cy = 220;
-  RecoveryChoiceDialog state{heading, content, labels};
+  RecoveryChoiceDialog state{heading, content, labels, presentation != nullptr, presentation};
   const auto selected = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &resource.dialog, owner, RecoveryChoiceProcedure, reinterpret_cast<LPARAM>(&state));
   if (selected == -1)
     throw std::runtime_error("The recovery choices could not be displayed.");
@@ -180,7 +212,7 @@ void RecoverySessionsView(HWND owner, const std::filesystem::path& game)
   RecoveryWork(owner,[&]{coordinator.ReviewInterruptedReopen(intents.at(selected).id);});
   std::wstring details;
   for (const auto& session : coordinator.Plan().sessions) details += Wide(session.label) + L"\n";
-  if (!RecoveryConfirm(owner, L"Reopen the stopped members of this saved group?\n\n" + details)) return;
+  if (!RecoveryConfirm(owner, L"Reopen the games that are still closed?\n\n" + details)) return;
   std::string failures;
   RecoveryWork(owner,[&]{
     coordinator.ReserveReopenRecovery();coordinator.Restart();
@@ -189,10 +221,83 @@ void RecoverySessionsView(HWND owner, const std::filesystem::path& game)
         failures+=session.label+": "+session.message+"\n";
     coordinator.Release();
   });
-  if(!failures.empty())throw std::runtime_error("Some sessions could not reopen:\n"+failures
-      +"\nThe group is retained. Correct the reported problem, then review this group again to retry. Running sessions will not be duplicated.");
+  if(!failures.empty())throw std::runtime_error("Some games couldn't reopen. Check the games below, then try again.\n\n"
+      "Details for support\n"+failures);
 }
 } // namespace
+
+WindowsInterruptedReopen InspectWindowsInterruptedReopen(const std::filesystem::path& game)
+{
+  try {
+    const auto root = DefaultCatalogRoot();
+    if (!std::filesystem::exists(root / ".locks"))
+      return {};
+    MaintenanceCoordinator coordinator(root, game);
+    const auto intents = coordinator.InterruptedReopenIntents();
+    if (intents.empty())
+      return {};
+    const auto& intent = intents.front();
+    if (!intent.problem.empty())
+      return {{}, intent.problem};
+    coordinator.ReviewInterruptedReopen(intent.id);
+    const auto& rows = coordinator.Plan().sessions;
+    const auto running = std::ranges::count_if(rows, [](const auto& row) { return row.phase == "ready"; });
+    return {intent.id, {}, static_cast<std::size_t>(running), rows.size()};
+  } catch (const std::exception& error) {
+    return {{}, error.what()};
+  }
+}
+
+std::string ShowWindowsInterruptedReopen(const std::filesystem::path& game, std::string_view id,
+                                         const std::function<bool()>& cancelled, HWND owner)
+{
+  WindowsMaintenancePresentation presentation(game, "sessions");
+  if (presentation.Existing())
+    return "A session review is already open. Finish or close it first.";
+  const auto stopped = [&] { return cancelled && cancelled(); };
+  std::unique_ptr<MaintenanceCoordinator> coordinator;
+  const auto work = [&](const std::function<void()>& action) {
+    if (owner)
+      RecoveryWork(owner, action);
+    else
+      action(); // A Mod panel already owns a worker and shows progress.
+  };
+  work([&] {
+    coordinator = std::make_unique<MaintenanceCoordinator>(DefaultCatalogRoot(), game);
+    coordinator->ReviewInterruptedReopen(id);
+  });
+  std::wstring details;
+  std::size_t missing = 0;
+  for (const auto& row : coordinator->Plan().sessions) {
+    const bool running = row.phase == "ready";
+    if (!running)
+      ++missing;
+    details += Wide(row.label) + (running ? L" — Already running\r\n" : L" — Will reopen\r\n");
+  }
+  if (missing == 0)
+    return "These games are already running.";
+  if (stopped() || RecoveryChoose(owner, L"Reopen games", L"Review the games from your last restart. Open games stay open.",
+                                   {details}, &presentation) < 0 || stopped())
+    return {};
+  work([&] {
+    coordinator->ReserveReopenRecovery();
+    coordinator->Restart();
+    coordinator->Release();
+  });
+  const auto& rows = coordinator->Plan().sessions;
+  const auto running = std::ranges::count_if(rows, [](const auto& row) {
+    return row.phase == "ready" || row.phase == "started";
+  });
+  if (static_cast<std::size_t>(running) == rows.size())
+    return "All games from this restart are running.";
+  std::string problems;
+  for (const auto& row : rows)
+    if (row.phase != "ready" && row.phase != "started")
+      problems += "\r\n" + row.label + ": " + row.message;
+  return std::to_string(running) + " of " + std::to_string(rows.size()) + " games are running. "
+         + "Check the game that couldn't reopen, then try again.\r\n\r\nDetails for support" + problems;
+}
+
 void ShowWindowsProfileRecovery(const std::filesystem::path& game, HWND owner)
 {
   for (;;) {

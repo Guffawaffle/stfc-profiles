@@ -78,13 +78,23 @@ struct MaintenancePanel::Impl {
     const auto at = SendDlgItemMessageW(window, choices, CB_GETCURSEL, 0, 0);
     return at == CB_ERR || static_cast<size_t>(at) >= snapshot.choices.size() ? nullptr : &snapshot.choices[at];
   }
+  bool HasSecondary() const {
+    return bool(options.secondary_action) && !snapshot.secondary_action_key.empty() &&
+           !snapshot.secondary_action_label.empty();
+  }
   void Buttons() {
     const bool enabled = !busy && !external_busy && !confirming && !close_requested;
     EnableWindow(GetDlgItem(window, choices), enabled && !snapshot.choices.empty());
     EnableWindow(GetDlgItem(window, refresh), enabled);
     EnableWindow(GetDlgItem(window, prereleases), enabled && options.supports_prerelease_filter);
     EnableWindow(GetDlgItem(window, install), enabled && Choice() && bool(options.install));
-    EnableWindow(GetDlgItem(window, restore), enabled && !snapshot.backup_key.empty() && bool(options.restore));
+    const bool secondary = HasSecondary();
+    ShowWindow(GetDlgItem(window, restore), secondary || options.show_restore_button ? SW_SHOW : SW_HIDE);
+    EnableWindow(GetDlgItem(window, restore),
+                 enabled && (secondary || (options.show_restore_button && !snapshot.backup_key.empty() && options.restore)));
+    SetDlgItemTextW(window, restore,
+                   secondary ? PanelWide(snapshot.secondary_action_label).c_str()
+                             : layout.dense ? L"Restore" : L"Restore backup");
     SetDlgItemTextW(window, close, L"Close");
   }
   void Selected() {
@@ -100,7 +110,7 @@ struct MaintenancePanel::Impl {
   void Populate() {
     SetDlgItemTextW(window, installed, PanelWide(snapshot.installed).c_str());
     SendDlgItemMessageW(window, choices, CB_RESETCONTENT, 0, 0);
-    int selected = 0;
+    int selected = options.require_explicit_choice ? CB_ERR : 0;
     bool found = false;
     for (size_t at = 0; at < snapshot.choices.size(); ++at) {
       const auto &choice = snapshot.choices[at];
@@ -114,12 +124,12 @@ struct MaintenancePanel::Impl {
     if (!snapshot.choices.empty())
       SendDlgItemMessageW(window, choices, CB_SETCURSEL, selected, 0);
     Selected();
-    auto text = snapshot.details;
-    if (!result.empty())
-      text += (text.empty() ? "" : "\r\n\r\n") + result;
+    auto text = result;
+    if (!snapshot.details.empty())
+      text += (text.empty() ? "" : "\r\n\r\n") + snapshot.details;
     Status(text, result_error);
   }
-  void Begin(bool inspect, WindowsMaintenancePanelChoice choice = {}, std::string backup = {}) {
+  void Begin(bool inspect, WindowsMaintenancePanelChoice choice = {}, std::string backup = {}, std::string secondary = {}) {
     if (busy || external_busy)
       return;
     if (worker.joinable())
@@ -135,33 +145,48 @@ struct MaintenancePanel::Impl {
     Buttons();
     Notify();
     try {
-      worker = std::thread([this, inspect, request = request, choice = std::move(choice), backup = std::move(backup)] {
-        try {
-          const auto cancel = [this] { return cancelled.load(); };
-          if (inspect) {
+      worker = std::thread([this, inspect, request = request, choice = std::move(choice), backup = std::move(backup),
+                            secondary = std::move(secondary)] {
+        const auto cancel = [this] { return cancelled.load(); };
+        const auto failed = [this](std::string message) {
+          result += (result.empty() ? "" : "\r\n\r\n") + message;
+          result_error = true;
+        };
+        const auto refresh_snapshot = [&] {
+          try {
             pending = options.inspect(request, cancel);
             pending_valid = true;
-          } else if (!backup.empty())
-            result = options.restore(backup);
-          else
-            result = options.install(choice, cancel);
-          if (!inspect && !cancelled) {
-            pending = options.inspect(request, cancel);
+          } catch (const std::exception &error) {
+            failed(error.what());
+          } catch (...) {
+            failed("Could not check the installation. Refresh to try again.");
+          }
+          if (!pending_valid) {
+            // Failed inspection provides no current authority. An operation
+            // error, however, still gets one fresh inspection so a verified
+            // reopen/repair action can remain available after a partial result.
+            pending = {};
+            pending.installed = "Installation status unavailable. Refresh to check again.";
             pending_valid = true;
           }
-        } catch (const std::exception &error) {
-          result = error.what();
-          result_error = true;
-        } catch (...) {
-          result = "The maintenance operation could not finish. Inspect the installation before retrying.";
-          result_error = true;
-        }
-        if (result_error) {
-          // A producer exception gives no current-state guarantee. Optional
-          // discovery failures should instead return a verified offline snapshot.
-          pending = {};
-          pending.installed = "Installation state unavailable. Refresh to inspect.";
-          pending_valid = true;
+        };
+        if (inspect)
+          refresh_snapshot();
+        else {
+          try {
+            if (!secondary.empty())
+              result = options.secondary_action(secondary, cancel);
+            else if (!backup.empty())
+              result = options.restore(backup);
+            else
+              result = options.install(choice, cancel);
+          } catch (const std::exception &error) {
+            failed(error.what());
+          } catch (...) {
+            failed("The operation did not finish. Check the installation before trying again.");
+          }
+          if (!cancelled)
+            refresh_snapshot();
         }
         PostMessageW(window, panel_completed, 0, 0);
       });
@@ -212,7 +237,7 @@ struct MaintenancePanel::Impl {
     place(close, layout.close, layout.dense ? Font::Small : Font::Strong);
     place(install, layout.install, layout.dense ? Font::Small : Font::Strong);
     place(installation, layout.installation, Font::Small);
-    SetDlgItemTextW(window, restore, layout.dense ? L"Restore" : L"Restore backup");
+    Buttons();
     InvalidateRect(window, nullptr, TRUE);
   }
   void Initialize() {
@@ -268,7 +293,9 @@ struct MaintenancePanel::Impl {
       case WM_DRAWITEM: {
         const auto &item = *reinterpret_cast<DRAWITEMSTRUCT *>(lparam);
         if (state->theme.DrawButton(item, install) ||
-            state->theme.DrawCombo(item, state->busy ? L"Loading…" : L"No available choices"))
+            state->theme.DrawCombo(item, state->busy ? L"Loading…" : state->snapshot.choices.empty()
+                                                                           ? L"No available versions"
+                                                                           : L"Choose a version"))
           return TRUE;
         break;
       }
@@ -304,6 +331,9 @@ struct MaintenancePanel::Impl {
           state->snapshot.choices.clear();
           state->snapshot.backup_key.clear();
           state->snapshot.backup_confirmation.clear();
+          state->snapshot.secondary_action_key.clear();
+          state->snapshot.secondary_action_label.clear();
+          state->snapshot.secondary_action_confirmation.clear();
           SendDlgItemMessageW(window, choices, CB_RESETCONTENT, 0, 0);
           state->Selected();
           state->Begin(true);
@@ -317,19 +347,28 @@ struct MaintenancePanel::Impl {
           state->Begin(true);
           return 0;
         }
-        if ((id == install && state->Choice() && state->options.install) ||
-            (id == restore && !state->snapshot.backup_key.empty() && state->options.restore)) {
-          const bool backup = id == restore;
-          auto choice = backup ? WindowsMaintenancePanelChoice{} : *state->Choice();
+        const bool secondary = id == restore && state->HasSecondary();
+        if ((id == install && state->Choice() && state->options.install) || secondary ||
+            (id == restore && state->options.show_restore_button && !state->snapshot.backup_key.empty() &&
+             state->options.restore)) {
+          const bool backup = id == restore && !secondary;
+          auto choice = id == restore ? WindowsMaintenancePanelChoice{} : *state->Choice();
           auto key = state->snapshot.backup_key;
-          auto prompt = backup ? state->snapshot.backup_confirmation : choice.confirmation;
+          auto secondary_key = state->snapshot.secondary_action_key;
+          auto prompt = secondary ? state->snapshot.secondary_action_confirmation
+                                  : backup ? state->snapshot.backup_confirmation : choice.confirmation;
+          if (secondary && prompt.empty()) {
+            state->Begin(false, {}, {}, std::move(secondary_key));
+            return 0;
+          }
           if (prompt.empty())
             prompt = "Continue with the selected operation?";
           state->confirming = true;
           state->Buttons();
           state->Notify();
           const auto answer =
-              MessageBoxW(window, PanelWide(prompt).c_str(), backup ? L"Restore backup" : L"Confirm installation",
+              MessageBoxW(window, PanelWide(prompt).c_str(), secondary ? L"Confirm action"
+                                                                     : backup ? L"Restore backup" : L"Confirm installation",
                           MB_OKCANCEL | MB_ICONINFORMATION | MB_DEFBUTTON2);
           state->confirming = false;
           state->Buttons();
@@ -337,7 +376,8 @@ struct MaintenancePanel::Impl {
           if (state->close_requested)
             state->Close();
           else if (answer == IDOK)
-            state->Begin(false, std::move(choice), backup ? std::move(key) : std::string{});
+            state->Begin(false, std::move(choice), backup ? std::move(key) : std::string{},
+                         secondary ? std::move(secondary_key) : std::string{});
           return 0;
         }
         break;
