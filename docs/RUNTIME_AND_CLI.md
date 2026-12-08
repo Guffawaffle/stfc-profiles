@@ -166,8 +166,11 @@ stfc-profiles launch --profile ID \
 
 The coordinator inspects the runtime's
 native-architecture Mach-O contract without loading it, checks the game's loader
-entitlements, starts a separate suspended executable, publishes its exact process
-identity, then resumes it. Success requires the requested profile's runtime-ready
+entitlements, and starts a separate executable while holding the catalog
+admission barrier across process observation and pending-receipt publication.
+The child's own admission takes that barrier before touching isolated state.
+If the launcher dies, the child can finish isolated admission; it cannot remain
+orphaned in a suspended state. Success requires the requested profile's runtime-ready
 receipt and live writer lease. Missing capability fails before game startup.
 
 The complete community-mod preview app bundles `stfc-profiles` beside its dylib;

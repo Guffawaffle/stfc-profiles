@@ -159,6 +159,157 @@ void RecoveryValidatesBeforeReplacing()
   Throws([&]{ProfilePrefsStore store(f.root,id,ProfileOpenMode::Existing,lease);},"invalid backup restored");
   Check(fs::exists(backup) && !fs::exists(f.File(id)),"failed backup validation altered evidence");
 }
+void ExplicitBackupRepairPreservesEvidence()
+{
+  Fixture f; const auto id=f.Create("Synthetic Explicit Recovery");
+  {
+    SessionLease lease(f.root,id); ProfilePrefsStore store(f.root,id,ProfileOpenMode::New,lease);
+    store.SetInt(u"account",731); store.SetString(u"token",u"SYNTHETIC_RECOVERED"); lease.MarkReady();
+  }
+  const auto good=Bytes(f.File(id));
+  auto backup=f.File(id); backup+=".bak";
+  fs::copy_file(f.File(id),backup);
+  std::ofstream(f.File(id),std::ios::binary|std::ios::trunc)<<"damaged encrypted primary";
+  const auto bad=Bytes(f.File(id));
+  const auto repair_root=f.root/".";
+  fs::path evidence;
+  {
+    SessionLease lease(f.root,id);
+    Throws([&]{ ProfileRepairLease repair(f.root,id); },"repair acquired active writer profile");
+    Throws([&]{ ProfilePrefsStore normal(f.root,id,ProfileOpenMode::Existing,lease); },
+           "ordinary open silently replaced damaged primary");
+  }
+  {
+    ProfileRepairLease lease(f.root,id);
+    const auto status=ProfilePrefsStore::InspectRecovery(repair_root,id,lease);
+    Check(status.primaryPresent && !status.primaryValid && !status.primaryProblem.empty()
+          && status.backupPresent && status.backupValid && !status.backupMatchesPrimary,
+          "backup inspection did not distinguish damaged primary from valid backup");
+    Check(Bytes(f.File(id))==bad && Bytes(backup)==good,"inspection modified preferences");
+    Throws([&]{ SessionLease normal(f.root,id); },"writer acquired profile during repair");
+    evidence=ProfilePrefsStore::RestoreBackup(repair_root,id,lease);
+    // The lease canonicalizes the root (for example /tmp to /private/tmp).
+    Check(evidence.parent_path()==lease.Directory()
+          && fs::equivalent(evidence.parent_path(),f.File(id).parent_path())
+          && evidence.filename().string().starts_with("player_prefs.recovery."),
+          "repair evidence escaped the held physical profile directory");
+    Check(Bytes(evidence/"primary.bin")==bad && Bytes(evidence/"backup.bin")==good,
+          "repair failed to preserve both original encrypted files");
+    Check(Bytes(f.File(id))==good && Bytes(backup)==good,"repair lost backup or changed its ciphertext");
+    const auto repaired=ProfilePrefsStore::InspectRecovery(f.root,id,lease);
+    Check(repaired.primaryValid && repaired.backupValid && repaired.backupMatchesPrimary,
+          "repaired store did not authenticate under original ID");
+    Throws([&]{ ProfilePrefsStore::RestoreBackup(f.root,id,lease); },"identical repair was not a no-op");
+  }
+  {
+    SessionLease lease(f.root,id); ProfilePrefsStore normal(f.root,id,ProfileOpenMode::Existing,lease);
+    Check(normal.GetInt(u"account",0)==731 && normal.GetString(u"token")==u"SYNTHETIC_RECOVERED",
+          "repair failed to preserve account preferences under original identity");
+  }
+  Check(Bytes(evidence/"primary.bin")==bad && Bytes(evidence/"backup.bin")==good,
+        "normal store open erased explicit recovery evidence");
+}
+void ExplicitBackupRepairRejectsInvalidIdentity()
+{
+  Fixture f; const auto id=f.Create("Synthetic Repair Target"),other=f.Create("Synthetic Repair Source");
+  for (const auto& current:{id,other}) {
+    SessionLease lease(f.root,current); ProfilePrefsStore store(f.root,current,ProfileOpenMode::New,lease);
+    store.SetString(u"identity",std::u16string(current.begin(),current.end())); lease.MarkReady();
+  }
+  auto backup=f.File(id); backup+=".bak"; fs::copy_file(f.File(other),backup);
+  const auto original=Bytes(f.File(id)),wrong=Bytes(backup);
+  ProfileRepairLease lease(f.root,id);
+  const auto status=ProfilePrefsStore::InspectRecovery(f.root,id,lease);
+  Check(status.primaryValid && status.backupPresent && !status.backupValid,
+        "cross-ID backup passed recovery inspection");
+  Throws([&]{ ProfilePrefsStore::RestoreBackup(f.root,id,lease); },"cross-ID backup restored");
+  Throws([&]{ ProfilePrefsStore::InspectRecovery(f.root,other,lease); },"inspection accepted mismatched lease");
+  Throws([&]{ ProfilePrefsStore::RestoreBackup(f.root,other,lease); },"repair accepted mismatched lease");
+  Check(Bytes(f.File(id))==original && Bytes(backup)==wrong,"rejected repair changed original evidence");
+  for (const auto& entry:fs::directory_iterator(f.File(id).parent_path()))
+    Check(!entry.path().filename().string().starts_with("player_prefs.recovery."),
+          "invalid backup created recovery output before authentication");
+}
+void ExplicitBackupRepairHandlesMissingAndHealthyPrimary()
+{
+  Fixture f; const auto id=f.Create("Synthetic Missing Repair");
+  {
+    SessionLease lease(f.root,id); ProfilePrefsStore store(f.root,id,ProfileOpenMode::New,lease);
+    store.SetInt(u"value",11); lease.MarkReady();
+  }
+  auto backup=f.File(id); backup+=".bak"; fs::rename(f.File(id),backup);
+  const auto good=Bytes(backup);
+  fs::path evidence;
+  {
+    ProfileRepairLease lease(f.root,id);
+    auto status=ProfilePrefsStore::InspectRecovery(f.root,id,lease);
+    Check(!status.primaryPresent && status.backupValid,"missing primary backup was not inspectable");
+    evidence=ProfilePrefsStore::RestoreBackup(f.root,id,lease);
+    Check(Bytes(f.File(id))==good && Bytes(evidence/"backup.bin")==good
+          && !fs::exists(evidence/"primary.bin"),"missing-primary repair lost its backup");
+  }
+  // Explicit rollback of a different healthy primary also preserves both versions.
+  {
+    SessionLease lease(f.root,id); ProfilePrefsStore newer(f.root,id,ProfileOpenMode::Existing,lease);
+    newer.SetInt(u"value",22);
+  }
+  const auto newer=Bytes(f.File(id));
+  fs::copy_file(evidence/"backup.bin",backup);
+  {
+    ProfileRepairLease lease(f.root,id);
+    const auto second=ProfilePrefsStore::RestoreBackup(f.root,id,lease);
+    Check(Bytes(second/"primary.bin")==newer && Bytes(second/"backup.bin")==good,
+          "explicit healthy-primary rollback discarded a version");
+  }
+  {
+    SessionLease lease(f.root,id); ProfilePrefsStore reopened(f.root,id,ProfileOpenMode::Existing,lease);
+    Check(reopened.GetInt(u"value",0)==11,"explicit healthy-primary rollback used wrong version");
+  }
+}
+#if _WIN32
+void ExplicitBackupRepairKeepsEvidenceWhenReplacementFails()
+{
+  Fixture f; const auto id=f.Create("Synthetic Locked Repair");
+  {
+    SessionLease lease(f.root,id); ProfilePrefsStore store(f.root,id,ProfileOpenMode::New,lease);
+    store.SetInt(u"value",91); lease.MarkReady();
+  }
+  auto backup=f.File(id); backup+=".bak"; fs::copy_file(f.File(id),backup);
+  std::ofstream(f.File(id),std::ios::binary|std::ios::trunc)<<"damaged locked primary";
+  const auto bad=Bytes(f.File(id)),good=Bytes(backup);
+  ProfileRepairLease lease(f.root,id);
+  auto locked=CreateFileW(f.File(id).c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
+  Check(locked!=INVALID_HANDLE_VALUE,"could not lock synthetic primary");
+  try {
+    Throws([&]{ ProfilePrefsStore::RestoreBackup(f.root,id,lease); },"repair replaced locked primary");
+    Check(Bytes(f.File(id))==bad && Bytes(backup)==good,"failed replacement damaged retained originals");
+    unsigned retained=0;
+    for (const auto& entry:fs::directory_iterator(f.File(id).parent_path()))
+      if (entry.path().filename().string().starts_with("player_prefs.recovery.")) {
+        Check(Bytes(entry.path()/"backup.bin")==good,"failed replacement lost authenticated candidate"); ++retained;
+      }
+    Check(retained==1,"failed replacement did not retain recovery evidence");
+  } catch (...) { CloseHandle(locked); throw; }
+  CloseHandle(locked);
+  const auto evidence=ProfilePrefsStore::RestoreBackup(f.root,id,lease);
+  Check(Bytes(evidence/"primary.bin")==bad && Bytes(f.File(id))==good,"retry after unlock could not recover");
+}
+#endif
+void InterruptedPreferencePublicationRemainsRepairable()
+{
+  Fixture f;const auto id=f.Create("Synthetic interrupted repair");
+  {SessionLease lease(f.root,id);ProfilePrefsStore store(f.root,id,ProfileOpenMode::New,lease);store.SetInt(u"kept",9);store.FinishNewProfile();lease.MarkReady();}
+  const auto good=Bytes(f.File(id));auto backup=f.File(id);backup+=".bak";
+  std::ofstream(backup,std::ios::binary)<<good;std::ofstream(f.File(id),std::ios::binary)<<"damaged primary";
+  ProfileRepairLease lease(f.root,id);
+  const auto evidence=lease.Directory()/"player_prefs.recovery.interrupted";fs::create_directory(evidence);
+  Throws([&]{detail::RestorePrefsBackup(backup,f.File(id),evidence,[]{throw std::runtime_error("interrupted before publication");});},"Preservation interruption was not injected");
+  Check(fs::hard_link_count(f.File(id))==1,"Interrupted repair linked the installed primary to evidence");
+  Check(Bytes(f.File(id))=="damaged primary"&&Bytes(backup)==good,"Interrupted repair changed original files");
+  const auto status=ProfilePrefsStore::InspectRecovery(f.root,id,lease);Check(!status.primaryValid&&status.backupValid,"Interrupted repair blocked new inspection");
+  const auto retry=ProfilePrefsStore::RestoreBackup(f.root,id,lease);
+  Check(Bytes(retry/"primary.bin")=="damaged primary"&&Bytes(f.File(id))==good,"Interrupted repair could not retry");
+}
 void RootAliasesPreserveLeaseIdentity()
 {
   Fixture f;const auto id=f.Create("Synthetic Root Alias");
@@ -236,6 +387,18 @@ void NativeImportRetainsUnitySemantics()
   Throws([&]{ProfilePrefsStore::CreateImported(directory,id,native);},"published directory accepted as import staging");
   Throws([&]{ProfilePrefsStore::CreateImported(staging,id,{});},"empty preferences published");
   ProfilePrefsStore::CreateImported(staging,id,native);
+  ProfilePrefsStore::ValidateImported(staging,id);
+  fs::remove(staging/"player_prefs.bin.initialized");
+  Throws([&]{ProfilePrefsStore::ValidateImported(staging,id);},"incomplete import marker accepted for publication");
+  detail::InitializePrefsMarker(staging/"player_prefs.bin.initialized");
+  Throws([&]{ProfilePrefsStore::ValidateImported(directory,id);},"published directory accepted as recovery import");
+  Throws([&]{ProfilePrefsStore::ValidateImported(staging,"0123456789abcdef0123456789abcdef");},
+         "mismatched import ID accepted during recovery validation");
+  const auto original_import=Bytes(staging/"player_prefs.bin");
+  std::ofstream(staging/"player_prefs.bin",std::ios::binary|std::ios::trunc)<<"partial import ciphertext";
+  Throws([&]{ProfilePrefsStore::ValidateImported(staging,id);},"damaged import authenticated for recovery");
+  Check(Bytes(staging/"player_prefs.bin")=="partial import ciphertext","failed import validation changed evidence");
+  std::ofstream(staging/"player_prefs.bin",std::ios::binary|std::ios::trunc)<<original_import;
   Check(Bytes(staging/"player_prefs.bin").find("SYNTHETIC_IMPORT")==std::string::npos,"import secret persisted as plaintext");
   fs::remove_all(directory); fs::rename(staging,directory);
   {
@@ -263,6 +426,11 @@ int main()
   try {
     EstablishedVersionOneRemainsReadable();NativeImportRetainsUnitySemantics();PersistenceAndEncryption();MissingEstablishedDataNeverReinitializes();WrongIdentityAndLeaseRefused();
     StableLeaseExcludesWritersAndMoves();RecoveryValidatesBeforeReplacing();RootAliasesPreserveLeaseIdentity();InterruptedFirstUsePreservesCommittedValues();
+    ExplicitBackupRepairPreservesEvidence();ExplicitBackupRepairRejectsInvalidIdentity();
+    ExplicitBackupRepairHandlesMissingAndHealthyPrimary();InterruptedPreferencePublicationRemainsRepairable();
+#if _WIN32
+    ExplicitBackupRepairKeepsEvidenceWhenReplacementFails();
+#endif
     std::cout<<"profile preference store tests passed\n";return 0;
   } catch (const std::exception& error) { std::cerr<<"profile preference tests failed: "<<error.what()<<'\n';return 1; }
 }

@@ -38,7 +38,7 @@ struct Arguments {
   std::string operation;
   std::map<std::string,std::string> values;
   std::vector<std::string> positional;
-  bool json=false,archived=false,permanent=false,approve_elevation=false;
+  bool json=false,archived=false,permanent=false,approve_elevation=false,confirm=false;
 };
 Arguments Parse(const std::vector<std::string>& input)
 {
@@ -47,12 +47,14 @@ Arguments Parse(const std::vector<std::string>& input)
     const auto& argument=input[i];
     if (argument=="--approve-elevation") { result.approve_elevation=true; continue; }
     if (argument=="--json") { result.json=true; continue; }
+    if (argument=="--confirm") { result.confirm=true; continue; }
     if (argument=="--archived") { result.archived=true; continue; }
     if (argument=="--permanent") { result.permanent=true; continue; }
     if (argument=="--profile" || argument=="--game" || argument=="--game-dir" || argument=="--root"
         || argument=="--output" || argument=="--expected-revision" || argument=="--expected-version"
         || argument=="--url" || argument=="--ready-fd" || argument=="--user" || argument=="--installation" || argument=="--runtime"
-        || argument=="--browser" || argument=="--browser-mode") {
+        || argument=="--browser" || argument=="--browser-mode" || argument=="--scope" || argument=="--entry"
+        || argument=="--action" || argument=="--candidate" || argument=="--recovery-id") {
       if (i+1==input.size() || input[i+1].starts_with("--"))
         throw std::runtime_error(argument+" requires a separate value");
       if (!result.values.emplace(argument=="--game-dir"?"--game":argument,input[++i]).second)
@@ -154,6 +156,12 @@ void Help()
            <<"stfc-profiles game check [--game PATH | --profile ID]\n"
            <<"stfc-profiles game update [--game PATH | --profile ID] [--expected-version VERSION]\n"
            <<"stfc-profiles game recover [--game PATH | --profile ID]\n"
+           <<"stfc-profiles recovery inspect [--json]\n"
+           <<"stfc-profiles recovery repair --scope profiles|archives --entry NAME --action ACTION --expected-revision REVISION --confirm\n"
+           <<"  Actions: keep-current, restore-metadata (--candidate FILE), complete-creation, quarantine, retain-stale-receipts.\n"
+           <<"stfc-profiles recovery restore --recovery-id ID --expected-revision REVISION --confirm\n"
+           <<"stfc-profiles recovery preferences --profile ID\n"
+           <<"stfc-profiles recovery restore-preferences --profile ID --expected-revision REVISION --confirm\n"
            <<"Options: --json, --root PATH, --expected-revision REVISION\n";
 }
 #if _WIN32
@@ -322,11 +330,39 @@ int Run(const std::vector<std::string>& input)
   try {
     auto args=Parse(input);
     if (args.operation.empty() || args.operation=="--help" || args.operation=="help") { Help(); return 0; }
+    if (args.operation=="recovery") {
+      if (args.positional.size()!=1 || args.archived || args.permanent || args.approve_elevation)
+        throw std::runtime_error("Use recovery inspect|repair|restore|preferences|restore-preferences with explicit selectors.");
+      const std::map<std::string,std::string> operations{{"inspect","inspect-recovery"},{"repair","repair-catalog"},
+        {"restore","repair-catalog"},{"preferences","inspect-preferences"},{"restore-preferences","restore-preferences"}};
+      const auto verb=args.positional.front(); const auto selected=operations.find(verb);
+      if(selected==operations.end())throw std::runtime_error("Unknown recovery command.");
+      Json request{{"operation",selected->second},{"confirmed",args.confirm}};
+      for(const auto& [option,value]:args.values){
+        const std::map<std::string,std::string> fields{{"--root","root"},{"--scope","scope"},{"--entry","entry"},
+          {"--action","action"},{"--candidate","candidate"},{"--recovery-id","recoveryId"},
+          {"--expected-revision","expectedRevision"},{"--profile","id"}};
+        const auto field=fields.find(option);if(field==fields.end())throw std::runtime_error(option+" is not a recovery option");
+        request[field->second]=value;
+      }
+      if(verb=="restore")request["action"]="restore-entry";
+      if(verb=="repair"||verb=="restore"||verb=="restore-preferences") {
+        Required(args,"--expected-revision");
+        if(!args.confirm)throw std::runtime_error("Inspect the selected data, then repeat with --confirm to preserve and repair it.");
+      }
+      if(verb=="repair"){Required(args,"--scope");Required(args,"--entry");Required(args,"--action");}
+      if(verb=="restore")Required(args,"--recovery-id");
+      if(verb=="preferences"||verb=="restore-preferences")Required(args,"--profile");
+      const auto response=Call(request);std::cout<<response.dump(args.json?-1:2)<<'\n';return response.value("ok",false)?0:1;
+    }
+    if(args.confirm || args.values.contains("--scope") || args.values.contains("--entry")
+        || args.values.contains("--action") || args.values.contains("--candidate") || args.values.contains("--recovery-id"))
+      throw std::runtime_error("Recovery selectors and --confirm apply only to recovery commands.");
 #if ! _WIN32
     if (args.operation=="--internal-browser") return InternalBrowser(args);
 #endif
     if (args.values.contains("--browser") || args.values.contains("--browser-mode")) {
-      if (args.operation!="launch") throw std::runtime_error("browser options apply only to macOS profile launch");
+      if (args.operation!="launch" && args.operation!="launcher-launch") throw std::runtime_error("browser options apply only to macOS profile launch");
 #if !__APPLE__
       throw std::runtime_error("browser options apply only to macOS profile launch");
 #endif

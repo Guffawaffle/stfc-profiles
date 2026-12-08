@@ -29,6 +29,9 @@ The profile-only tool and community mod are mutually exclusive distributions in
 one game installation. Both compile the same pinned library into their
 single bootstrap DLL. Installing capability does not activate a profile;
 ordinary launches retain ordinary state and named launches isolate or fail.
+Shared [catalog recovery](docs/CATALOG_RECOVERY.md) and
+[preference backup restoration](docs/PREFERENCE_RECOVERY.md) preserve damaged
+data and remain reachable independently of ordinary profile discovery.
 The explicit Mac `incognito-test` experiment retains game preference isolation
 but uses the usual shared private browser session; it does not claim browser
 cookie isolation or ownership of the ordinary browser.

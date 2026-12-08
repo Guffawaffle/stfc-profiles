@@ -675,13 +675,17 @@ public:
   void Field(HDC dc, Box box) const { Round(dc, Rect(box), field, border, 8); }
   void Paint(HWND window, std::initializer_list<Box> cards, int footer_y, const WindowsLauncherAppearance& appearance,
              const wchar_t* title, const wchar_t* subtitle, const wchar_t* kicker,
-             std::initializer_list<Box> fields = {}, bool compact = false) const {
+             std::initializer_list<Box> fields = {}, bool compact = false, int offset_y = 0) const {
     PAINTSTRUCT paint{};
     const auto dc = BeginPaint(window, &paint);
     const auto saved = SaveDC(dc);
     RECT client{};
     GetClientRect(window, &client);
     FillRect(dc, &client, background_brush_);
+    if (offset_y) {
+      SetViewportOrgEx(dc, 0, Px(offset_y), nullptr);
+      client.bottom -= Px(offset_y);
+    }
     for (const auto& card : cards)
       Round(dc, Rect(card), surface, border, 12);
     for (const auto& field_box : fields)

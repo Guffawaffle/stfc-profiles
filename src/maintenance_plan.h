@@ -25,12 +25,14 @@ inline nlohmann::json EncodeMaintenancePlan(const MaintenancePlan& plan) {
                     {"message", row.message},
                     {"reopen", row.reopen},
                     {"restartedProcessId", row.restarted_process_id},
-                    {"restartedStarted", row.restarted_started}});
+                    {"restartedStarted", row.restarted_started},
+                    {"workingDirectoryIdentity", row.working_directory_identity}});
   return {{"schema", "stfc-profiles-maintenance/v1"},
           {"gameDirectory", path_text(plan.game_directory)},
           {"physicalIdentity", plan.physical_identity},
           {"sessions", rows},
           {"phase", plan.phase},
+          {"recoveryId", plan.recovery_id},
           {"message", plan.message}};
 }
 

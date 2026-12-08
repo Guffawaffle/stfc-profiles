@@ -625,6 +625,78 @@ void IncompleteEntriesAreVisibleFailures()
   response=f.Call({{"operation","list"}});
   Check(!response.value("ok",false) || (response.contains("issues") && !response.at("issues").empty()),"corrupt metadata silently disappeared");
 }
+void InterruptedCatalogRecovery()
+{
+  Fixture f;const auto profile=f.Create("Preserved recovery");const auto id=profile.at("id").get<std::string>();
+  const auto directory=f.root/"profiles"/id;const auto original=FixtureBytes(directory/"metadata.json");
+  const auto pending=".write-"+std::string(32,'a')+".tmp";
+  std::ofstream(directory/pending)<<"{incomplete";
+  auto inspect=[&](const std::string& entry){
+    const auto result=f.Call({{"apiVersion",2},{"operation","inspect-recovery"}});Check(result.value("ok",false),result.dump());
+    for(const auto& item:result.at("entries"))if(item.at("entry")==entry)return item;
+    throw std::runtime_error("Recovery entry missing");
+  };
+  auto repair=[&](const Json& entry,const char* action,Json extra=Json::object()){
+    Json request{{"apiVersion",2},{"operation","repair-catalog"},{"scope",entry.at("scope")},{"entry",entry.at("entry")},
+      {"expectedRevision",entry.at("revision")},{"confirmed",true},{"action",action}};request.update(extra);return f.Call(request);
+  };
+  auto entry=inspect(id);Check(!entry.at("healthy").get<bool>(),"Interrupted metadata was hidden");
+  const auto denied=repair(entry,"keep-current",{{"confirmed",false}});Check(!denied.value("ok",false),"Recovery skipped confirmation");
+  Throws([&]{SessionLease lease(f.root,id);},"Strict launch accepted interrupted metadata");
+  auto repaired=repair(entry,"keep-current");Check(repaired.value("ok",false),repaired.dump());
+  Check(FixtureBytes(directory/"metadata.json")==original,"Keeping current changed metadata");
+  Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/pending)=="{incomplete","Interrupted bytes were not preserved");
+  Check(f.Find(id).at("name")=="Preserved recovery","Profile identity changed after repair");
+  // Invalid primary + complete candidate: explicitly choose the valid metadata.
+  std::ofstream(directory/"metadata.json")<<"{bad primary";std::ofstream(directory/pending)<<original;
+  entry=inspect(id);Check(entry.at("candidates").size()==1,"Valid pending metadata was not offered");
+  const auto stale=entry;std::ofstream(directory/pending)<<original<<"\n";
+  Check(!repair(stale,"restore-metadata",{{"candidate",pending}}).value("ok",false),"Stale candidate approval survived changed bytes");
+  entry=inspect(id);repaired=repair(entry,"restore-metadata",{{"candidate",pending}});Check(repaired.value("ok",false),repaired.dump());
+  Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/"metadata.json")=="{bad primary","Damaged primary evidence lost");
+  {SessionLease lease(f.root,id);
+    Check(!repair(inspect(id),"quarantine").value("ok",false),"Recovery moved a live profile");}
+  entry=inspect(id);repaired=repair(entry,"quarantine");Check(repaired.value("ok",false),repaired.dump());
+  Check(!fs::exists(directory),"Quarantine remained in active discovery");
+  auto history=f.Call({{"apiVersion",2},{"operation","inspect-recovery"}}).at("retained");Check(history.size()==1,"Quarantined profile not restorable");
+  auto restored=f.Call({{"apiVersion",2},{"operation","repair-catalog"},{"action","restore-entry"},
+    {"recoveryId",history.at(0).at("recoveryId")},{"expectedRevision",history.at(0).at("revision")},{"confirmed",true}});
+  Check(restored.value("ok",false),restored.dump());Check(f.Find(id).at("id")==id,"Restored profile changed immutable ID");
+  const auto stagedId=std::string(32,'c'),stagedName=".create-"+stagedId;
+  fs::create_directory(f.root/"profiles"/stagedName);std::ofstream(f.root/"profiles"/stagedName/"metadata.json")<<original;
+  repaired=repair(inspect(stagedName),"complete-creation");Check(repaired.value("ok",false),repaired.dump());
+  Check(f.Find(stagedId).at("id")==stagedId,"Staged creation changed its original ID");
+  f.created_ids.push_back(stagedId);
+  Check(!repair(inspect(id),"quarantine",{{"entry","../escape"}}).value("ok",false),"Recovery accepted traversal selector");
+  // Receipt corruption is evidence to reconcile, never permanent ownership.
+  const auto receipt=f.root/"sessions"/(id+".json");std::ofstream(receipt)<<"{invalid session";
+  entry=inspect(id);Check(!repair(entry,"quarantine").value("ok",false),"Corrupt receipt silently bypassed inactivity");
+  auto changed=entry;std::ofstream(receipt)<<"{changed session";
+  Check(!repair(changed,"retain-stale-receipts").value("ok",false),"Stale receipt approval survived changed bytes");
+  repaired=repair(inspect(id),"retain-stale-receipts");Check(repaired.value("ok",false),repaired.dump());
+  Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/(id+".json"))=="{changed session","Damaged session receipt bytes lost");
+  Check(!fs::exists(receipt),"Retained receipt still blocks admission");
+  {ProfileRepairLease lease(f.root,id);Check(lease.Owns(),"Repair exclusion not admitted after receipt reconciliation");}
+  // Oversized metadata keeps bounded parsing while still permitting preservation.
+  const auto large=std::string(70000,'x');std::ofstream(directory/"metadata.json")<<large;
+  std::ofstream(directory/pending)<<original;entry=inspect(id);
+  repaired=repair(entry,"restore-metadata",{{"candidate",pending}});Check(repaired.value("ok",false),repaired.dump());
+  Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/"metadata.json")==large,"Oversized primary was discarded");
+  std::ofstream(f.root/"profiles"/"unexpected.txt")<<large;
+  repaired=repair(inspect("unexpected.txt"),"quarantine");Check(repaired.value("ok",false),repaired.dump());
+  Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/"entry")==large,"Unexpected file could not be retained");
+  for(const auto& fileName:std::vector<std::string>{std::string(32,'e'),".create-"+std::string(32,'f')}) {
+    std::ofstream(f.root/"profiles"/fileName)<<"opaque profile-shaped file";
+    repaired=repair(inspect(fileName),"quarantine");Check(repaired.value("ok",false),repaired.dump());
+    Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/"entry")=="opaque profile-shaped file","Profile-shaped ordinary file was not preserved");
+  }
+  const auto importedId=std::string(32,'d'),importedName=".import-"+importedId;const auto imported=f.root/"profiles"/importedName;
+  fs::create_directory(imported);auto importedMetadata=Json::parse(original);importedMetadata["preferencesInitialized"]=true;
+  ProfilePrefsStore::CreateImported(imported,importedId,{{u"synthetic",4,{1,0,0,0}}});
+  std::ofstream(imported/"metadata.json")<<importedMetadata.dump();
+  repaired=repair(inspect(importedName),"complete-creation");Check(repaired.value("ok",false),repaired.dump());
+  Check(f.Find(importedId).at("preferencesInitialized").get<bool>(),"Completed import reset initialization");f.created_ids.push_back(importedId);
+}
 void FinderMetadataPreservesCatalogIdentity()
 {
   Fixture f;const auto profile=f.Create("Synthetic profile");const auto id=profile.at("id").get<std::string>();
@@ -816,7 +888,7 @@ int main(int argc,char** argv)
 #if _WIN32
     DefaultIsTypedMetadataOnly();NativeApiProjectsTypedDefault();InstallationRegistrationsBindPhysicalDirectories();OrdinaryLaunchDoesNotRequestIsolation();
 #endif
-    IdentityRevisionAndConflict();IncompleteEntriesAreVisibleFailures();FinderMetadataPreservesCatalogIdentity();
+    IdentityRevisionAndConflict();IncompleteEntriesAreVisibleFailures();InterruptedCatalogRecovery();FinderMetadataPreservesCatalogIdentity();
     FinderMetadataDoesNotHideUnknownEntries();LifecycleRequiresBothWriterAndBrowserInactivity();CrossProcessExclusionAndIdentity();
     std::cout<<"profile catalog tests passed\n";return 0;
   } catch (const std::exception& error) { std::cerr<<"profile catalog tests failed: "<<error.what()<<'\n';return 1; }

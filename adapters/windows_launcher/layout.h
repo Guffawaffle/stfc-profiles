@@ -14,10 +14,13 @@ struct PickerLayout {
   Box profile_label, combo, name_label, name, create, rename, status_label, status, progress, refresh, primary,
       installation, name_field;
   std::array<Box, 2> cards;
-  explicit PickerLayout(ClientSize available)
+  explicit PickerLayout(ClientSize available, bool embedded_page = false)
       : width(std::min(620, available.width)), height(std::min(566, available.height)),
         compact(width < 620 || height < 566), dense(false) {
-    RequireUsableClient(available);
+    if (embedded_page) {
+      if (available.width < 440 || available.height < 252)
+        throw std::runtime_error("The launcher needs a larger display work area at this scale.");
+    } else RequireUsableClient(available);
     if (!compact) {
       footer = 476;
       profile_label = {44, 138, 532, 18};
@@ -49,6 +52,19 @@ struct PickerLayout {
     name = {name_field.x + 12, row + (dense ? 3 : 8), name_field.width - 24, dense ? 20 : 22};
     create = {40 + input_width + gap, row, button, dense ? 26 : 36};
     rename = {width - 40 - button, row, button, dense ? 26 : 36};
+    if (height < 288) {
+      // The optional navigation strip shares the old 288-high minimum frame.
+      // A fixed, shorter status row keeps every profile control in its viewport.
+      footer = height - 58;
+      status_label = {40, 168, 68, 12};
+      status = {116, 164, width - 156, footer - 170};
+      cards = {Box{24, top, width - 48, form_height}, Box{24, 162, width - 48, footer - 168}};
+      progress = {24, footer - 6, width - 48, 3};
+      refresh = {24, footer + 4, 80, 26};
+      primary = {width - 224, footer + 2, 200, 28};
+      installation = InstallationFooter(width, height);
+      return;
+    }
     const int status_top = top + form_height + 12, status_bottom = footer - (dense ? 16 : 22);
     cards = {Box{24, top, width - 48, form_height}, Box{24, status_top, width - 48, status_bottom - status_top}};
     if (dense) {
@@ -118,6 +134,52 @@ struct MaintenanceLayout {
     columns[2] = dense ? 56 : 72;
     columns[3] = dense ? 84 : 112;
     columns[4] = available_columns - columns[0] - columns[1] - columns[2] - columns[3];
+  }
+};
+
+// Shared installation controls fit the same permanent viewport in a launcher
+// tab or a standalone repair window. Data and operation state never select it.
+struct MaintenancePanelLayout {
+  int width, height, footer;
+  bool compact, dense;
+  Box installed, choices, notes_heading, notes, status_heading, status, progress, refresh, restore, close, install,
+      installation;
+  std::array<Box, 2> cards;
+  explicit MaintenancePanelLayout(ClientSize available)
+      : width(available.width), height(available.height), footer(height - (height < 340 ? 56 : 74)),
+        compact(width < 660 || height < 500), dense(height < 340 || width < 560) {
+    if (width < 440 || height < 252)
+      throw std::runtime_error("The maintenance panel needs a larger display work area at this scale.");
+    const int start = dense ? 60 : compact ? 68 : 116;
+    const int field = dense ? 26 : 36;
+    const int notes_top = start + 24 + field + (dense ? 6 : 12);
+    const int rail = footer - (dense ? 6 : 10);
+    const int content_height = rail - notes_top - (dense ? 8 : 16);
+    const int notes_height = std::max(dense ? 34 : 40, content_height * 45 / 100);
+    const int heading_height = dense ? 16 : 20;
+    const int heading_gap = dense ? 2 : 4;
+    installed = {24, start, width - 48, dense ? 16 : 20};
+    choices = {24, start + 24, width - 48, 250};
+    notes_heading = {24, notes_top, width - 48, heading_height};
+    notes = {24, notes_top + heading_height + heading_gap, width - 48,
+             notes_height - heading_height - heading_gap};
+    const int status_top = notes_top + notes_height + (dense ? 4 : 12);
+    status_heading = {24, status_top, width - 48, heading_height};
+    status = {24, status_top + heading_height + heading_gap, width - 48,
+              rail - status_top - heading_height - heading_gap};
+    progress = {24, rail, width - 48, dense ? 3 : 4};
+    const int gap = dense ? 8 : 12;
+    const int refresh_width = dense ? 64 : 88, restore_width = dense ? 84 : 144;
+    const int close_width = dense ? 64 : 80;
+    const int row = footer + (dense ? 6 : 10), button_height = dense ? 26 : 40;
+    refresh = {24, row, refresh_width, button_height};
+    restore = {refresh.x + refresh.width + gap, row, restore_width, button_height};
+    install = {restore.x + restore.width + gap + close_width + gap, row,
+               width - 24 - (restore.x + restore.width + gap + close_width + gap), button_height};
+    close = {restore.x + restore.width + gap, row, close_width, button_height};
+    installation = InstallationFooter(width, height);
+    cards = {Box{16, start - 6, width - 32, notes.y + notes.height - start + (dense ? 8 : 12)},
+             Box{16, status_heading.y - 2, width - 32, rail - status_heading.y + 4}};
   }
 };
 } // namespace stfc::profiles::windows_ui

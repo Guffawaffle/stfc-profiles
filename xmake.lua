@@ -112,7 +112,7 @@ if is_plat("windows") then
         set_kind("static")
         set_default(false)
         add_deps("stfc-profiles-core")
-        add_files("adapters/windows_launcher/launcher.cc", "adapters/windows_launcher/maintenance.cc")
+        add_files("adapters/windows_launcher/launcher.cc", "adapters/windows_launcher/maintenance.cc", "adapters/windows_launcher/panel.cc")
         add_syslinks("user32", "gdi32", "comctl32", "uxtheme", "dwmapi")
         set_exceptions("cxx")
     target_end()
@@ -130,8 +130,11 @@ if is_plat("windows") then
             add_defines("NOMINMAX")
             add_includedirs("include")
             add_files("adapters/windows_launcher/" .. entry[2] .. ".cc", "tests/" .. entry[3] .. ".cc")
+            if entry[2] == "launcher" then
+                add_files("adapters/windows_launcher/maintenance.cc", "adapters/windows_launcher/panel.cc")
+            end
             add_packages("nlohmann_json")
-            add_syslinks("user32", "gdi32", "comctl32", "shell32", "advapi32", "uxtheme", "dwmapi", "gdiplus")
+            add_syslinks("user32", "gdi32", "comctl32", "shell32", "advapi32", "bcrypt", "uxtheme", "dwmapi", "gdiplus")
         target_end()
     end
 end

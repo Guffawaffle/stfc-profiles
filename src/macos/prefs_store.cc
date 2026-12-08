@@ -179,6 +179,33 @@ void RecoverPrefsBackup(const std::filesystem::path& backup, const std::filesyst
   SyncDirectory(target.parent_path());
   ErasePrefsFile(backup);
 }
+void RestorePrefsBackup(const std::filesystem::path& backup, const std::filesystem::path& target,
+                        const std::filesystem::path& preserved_directory,const std::function<void()>& after_preservation)
+{
+  const auto encrypted = Read(backup);
+  const auto retained = preserved_directory / "backup.bin";
+  const auto staged = preserved_directory / "restore.bin";
+  WriteNew(retained, encrypted);
+  WriteNew(staged, encrypted);
+  SyncDirectory(preserved_directory);
+  if (std::filesystem::exists(target)) {
+    const auto primary = preserved_directory / "primary.bin";
+    // A hard link would make an interrupted repair fail the next ordinary-file
+    // inspection. Copy independently so the still-installed primary keeps one
+    // link even if the owner dies before publication.
+    std::filesystem::copy_file(target, primary);
+    const auto retained = open(primary.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (retained < 0) Failure("could not open preserved preferences for durability");
+    const auto flushed = fsync(retained); close(retained);
+    if (flushed != 0) Failure("could not flush preserved preferences before restoration");
+    SyncDirectory(preserved_directory);
+  }
+  if(after_preservation)after_preservation();
+  if (rename(staged.c_str(), target.c_str()) != 0)
+    Failure("could not restore preferences; recovery evidence was preserved");
+  SyncDirectory(target.parent_path());
+  SyncDirectory(preserved_directory);
+}
 void ErasePrefsFile(const std::filesystem::path& file)
 {
   if (unlink(file.c_str()) != 0 && errno != ENOENT) Failure("could not remove preference recovery data");

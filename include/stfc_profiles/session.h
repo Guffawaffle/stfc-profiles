@@ -8,6 +8,25 @@
 
 namespace stfc::profiles {
 
+// Stopped-profile repair exclusion. Unlike SessionLease this does not publish
+// a live game session or require the installation to be launch-ready.
+class ProfileRepairLease {
+public:
+  ProfileRepairLease(const std::filesystem::path& root, std::string_view id);
+  ~ProfileRepairLease();
+  ProfileRepairLease(ProfileRepairLease&&) noexcept;
+  ProfileRepairLease& operator=(ProfileRepairLease&&) noexcept;
+  ProfileRepairLease(const ProfileRepairLease&) = delete;
+  ProfileRepairLease& operator=(const ProfileRepairLease&) = delete;
+  const std::filesystem::path& Root() const;
+  const std::filesystem::path& Directory() const;
+  const std::string& Id() const;
+  bool Owns() const noexcept;
+private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
 // Lifetime exclusion is rooted outside the active/archive directory. This
 // lease validates catalog admission and publishes a verified process identity.
 class SessionLease {

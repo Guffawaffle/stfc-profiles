@@ -9,7 +9,9 @@ namespace stfc::profiles::detail {
 bool HasMacLaunchContract(const std::filesystem::path& library);
 bool HasMacBrowserContract(const std::filesystem::path& library);
 void CheckMacLoaderEntitlements(const std::filesystem::path& executable);
-pid_t SpawnMacProfileSuspended(const std::filesystem::path& executable,
+// Starts normally. The catalog owner holds the shared admission barrier across
+// creation/publication, so launcher death cannot leave a suspended game behind.
+pid_t SpawnMacProfile(const std::filesystem::path& executable,
                               const std::filesystem::path& library, std::string_view id,
                               const std::filesystem::path& log,
                               std::optional<BrowserLaunchOptions> browser = std::nullopt);
