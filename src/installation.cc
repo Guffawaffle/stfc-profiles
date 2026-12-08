@@ -451,6 +451,23 @@ void Retain(const fs::path& transaction)
   const auto suffix=Hex(std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size()));
   Move(transaction,transaction.parent_path()/(transaction.filename().wstring()+L"-history-"+Path(suffix).wstring()));
 }
+// Never expose an active transaction until its first durable journal exists.
+// A killed initializer leaves only an inert sibling, not a launch blocker.
+void InitializeTransaction(const fs::path& transaction,const Json& journal,
+                           const std::function<void(std::string_view)>& checkpoint={})
+{
+  std::array<unsigned char,16> bytes{};
+  if(BCryptGenRandom(nullptr,bytes.data(),static_cast<ULONG>(bytes.size()),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0)
+    Fail("random_failed","Could not name update preparation.");
+  const auto suffix=Hex(std::string_view(reinterpret_cast<const char*>(bytes.data()),bytes.size()));
+  const auto preparing=transaction.parent_path()/(transaction.filename().wstring()+L"-preparing-"+Path(suffix).wstring());
+  if(!fs::create_directory(preparing))Fail("write_failed","Could not prepare the update journal.");
+  if(checkpoint)checkpoint("directory");
+  Journal(preparing,journal);
+  if(checkpoint)checkpoint("journal");
+  Move(preparing,transaction);
+  if(checkpoint)checkpoint("published");
+}
 void Identity(const Json& journal,const fs::path& game,std::string_view key)
 {
   if(journal.value("schemaVersion",0)!=1||journal.value("key",std::string{})!=key
@@ -764,7 +781,7 @@ Json Snapshot(const fs::path& game,const fs::path& transaction,bool active)
     Plain(transaction,true);
     if(!fs::exists(transaction/"journal.json")){
       result["transactionId"]=Key(game);result["state"]=active?"updating":"recovery-required";result["phase"]=active?"initializing":"invalid";result["requiresRecovery"]=!active;
-      result["message"]="The update directory has no journal; an empty orphan can be retained by explicit recovery.";return result;
+      result["message"]="The update directory has no journal. Explicit recovery can retain an empty or interrupted first-journal preparation; changed images remain blocked.";return result;
     }
     const auto journal=ParseJson(Read(transaction/"journal.json",32u<<20));Identity(journal,game,Key(game));
     const auto phase=journal.at("phase").get<std::string>();const bool incomplete=phase!="committed"&&phase!="recovered";
@@ -820,8 +837,16 @@ Json Run(const Json& request)
     if(!fs::exists(transaction))return Json{{"apiVersion",1},{"ok",true},{"installation",Snapshot(game,transaction,false)},{"recovered",false}};
     TreePlain(transaction);
     if(!fs::exists(transaction/"journal.json")){
-      if(!fs::is_empty(transaction))Fail("invalid_transaction","The update directory has unknown contents and no journal; preserve it for inspection.");
-      Durable(transaction/"orphan-recovery.json",Json{{"schemaVersion",1},{"key",lease.Key()},{"gameDirectory",Utf8(game)},{"reason","empty pre-journal interruption"}}.dump()+"\n",true);
+      // Older SDKs created the active directory before writing journal.json.
+      // No image mutation is possible before staging/backup exist. Admit only
+      // this exact pre-image layout, including truncated first-write bytes.
+      for(const auto& entry:fs::directory_iterator(transaction)){
+        if(entry.path().filename()!=L"journal.json.writing")
+          Fail("invalid_transaction","The update directory has unknown contents and no journal; preserve it for inspection.");
+        Plain(entry.path(),false);
+        if(fs::file_size(entry.path())>(32u<<20))Fail("invalid_transaction","The interrupted first journal exceeds its supported size.");
+      }
+      Baseline(game);
       Retain(transaction);return Json{{"apiVersion",1},{"ok",true},{"installation",Snapshot(game,transaction,false)},{"recovered",true},{"historyRetained",true}};
     }
     auto journal=ParseJson(Read(transaction/"journal.json",32u<<20));Identity(journal,game,lease.Key());
@@ -852,11 +877,10 @@ Json Run(const Json& request)
   if(plan.version<=installed){auto status=Snapshot(game,transaction,false);status["availableVersion"]=plan.version;status["updateAvailable"]=false;return Json{{"apiVersion",1},{"ok",true},{"installation",status},{"updated",false}};}
   Stopped(game);Space(game.parent_path(),plan.size+2*plan.extracted+(64ull<<20));
   const auto torrentBytes=Fetch(plan.torrent,16u<<20);const auto torrent=ParseTorrent(torrentBytes,plan);
-  if(!fs::create_directory(transaction))Fail("recovery_required","The installation already has an update transaction.");
   Json journal{{"schemaVersion",1},{"key",key},{"gameDirectory",Utf8(game)},{"targetVersion",plan.version},
     {"priorVersion",Read(game/".version",64)},{"phase","downloading"},{"downloadBytes",plan.size},{"downloadedBytes",0},
     {"extractedTotalBytes",plan.extracted},{"extractedBytes",0},{"files",Json::array()},{"directories",Json::array()}};
-  Journal(transaction,journal);
+  InitializeTransaction(transaction,journal);
   try {
   Durable(transaction/"manifest.xml",plan.manifest,true);
   Durable(transaction/"image.torrent",torrentBytes,true);std::uint64_t publishedDownload=0;

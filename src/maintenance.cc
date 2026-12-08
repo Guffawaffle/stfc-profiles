@@ -16,6 +16,7 @@
 #include <shellapi.h>
 #include <sddl.h>
 #include <winternl.h>
+#include <wincrypt.h>
 #endif
 
 namespace stfc::profiles {
@@ -458,6 +459,38 @@ struct Closing {
   DWORD pid;
   bool requested = false;
 };
+// Atomic job admission prevents an owner crash from leaving a suspended child
+// that looks live to recovery but can never finish startup.
+struct StartupJob {
+  Handle job;
+  STARTUPINFOEXW startup{};
+  std::vector<BYTE> attributes;
+  StartupJob() : job(CreateJobObjectW(nullptr,nullptr)) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (!job || !SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))
+      Fail("launch_failed","Could not protect ordinary startup from an interrupted controller.");
+    SIZE_T bytes=0;
+    InitializeProcThreadAttributeList(nullptr,1,0,&bytes);
+    if (!bytes) Fail("launch_failed","Windows startup-job attributes are unavailable.");
+    attributes.resize(bytes);
+    auto list=reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attributes.data());
+    if (!InitializeProcThreadAttributeList(list,1,0,&bytes))
+      Fail("launch_failed","Could not initialize ordinary startup-job attributes.");
+    startup.lpAttributeList=list;
+    startup.StartupInfo.cb=sizeof(startup);
+    if (!UpdateProcThreadAttribute(list,0,PROC_THREAD_ATTRIBUTE_JOB_LIST,&job.value,sizeof(job.value),nullptr,nullptr)) {
+      DeleteProcThreadAttributeList(list); startup.lpAttributeList=nullptr;
+      Fail("launch_failed","Windows could not bind the ordinary startup job.");
+    }
+  }
+  ~StartupJob() { if (startup.lpAttributeList) DeleteProcThreadAttributeList(startup.lpAttributeList); }
+  void Admit() {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    if (!SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limits,sizeof(limits)))
+      Fail("launch_failed","Could not complete ordinary startup-job admission.");
+  }
+};
 BOOL CALLBACK CloseWindow(HWND window, LPARAM raw) {
   auto& c = *reinterpret_cast<Closing*>(raw);
   DWORD pid = 0;
@@ -494,6 +527,11 @@ MaintenancePlan Decode(std::string_view text) {
   p.physical_identity = j.at("physicalIdentity").get<std::string>();
   p.phase = j.at("phase").get<std::string>();
   p.message = j.at("message").get<std::string>();
+  p.recovery_id = j.value("recoveryId", std::string{});
+#if _WIN32
+  if (!p.recovery_id.empty() && !TokenShape(p.recovery_id))
+    Fail("invalid_maintenance_plan", "The recovery intent identifier is invalid.");
+#endif
   if (!p.game_directory.is_absolute() || p.message.size() > 4096 ||
       (p.phase != "preview" && p.phase != "reserved" && p.phase != "closing" && p.phase != "stopped" &&
        p.phase != "cancelled" && p.phase != "close-failed" && p.phase != "applying" && p.phase != "applied" &&
@@ -521,6 +559,9 @@ MaintenancePlan Decode(std::string_view text) {
     s.reopen = a.at("reopen").get<bool>();
     s.restarted_process_id = a.value("restartedProcessId", 0u);
     s.restarted_started = a.value("restartedStarted", std::uint64_t{});
+    s.working_directory_identity = a.value("workingDirectoryIdentity", std::string{});
+    if (s.working_directory_identity.size() > 256)
+      Fail("invalid_maintenance_plan", "The working directory identity is invalid.");
 #if _WIN32
     const bool expected_executable = SamePath(s.executable.lexically_normal(), p.game_directory / "prime.exe");
 #else
@@ -539,9 +580,170 @@ MaintenancePlan Decode(std::string_view text) {
   }
   return p;
 }
+#if _WIN32
+constexpr std::size_t RecoveryFileLimit = MaintenanceSnapshotByteLimit + 32768;
+std::string RecoveryPrefix(const InstallationLease& observation) {
+  return "reopen-" + observation.Key() + "-";
+}
+fs::path RecoveryFile(const fs::path& root, const InstallationLease& observation, std::string_view id) {
+  if (!TokenShape(id)) Fail("invalid_recovery_intent", "The recovery intent identifier is invalid.");
+  return root / ".locks" / (RecoveryPrefix(observation) + std::string(id) + ".bin");
+}
+Handle RecoveryHandle(const fs::path& file, bool missing_ok = false) {
+  Handle handle(CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+  if (!handle) {
+    if (missing_ok && GetLastError() == ERROR_FILE_NOT_FOUND) return {};
+    Fail("invalid_recovery_intent", "The retained restart intent is unavailable.");
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(handle.value, &info)
+      || info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+      || info.nNumberOfLinks != 1)
+    Fail("invalid_recovery_intent", "The retained restart intent must be an ordinary singly linked file.");
+  return handle;
+}
+struct RecoveryBlob {
+  DATA_BLOB value{};
+  ~RecoveryBlob() { if (value.pbData) { SecureZeroMemory(value.pbData,value.cbData); LocalFree(value.pbData); } }
+};
+std::string RecoveryEntropy(const InstallationLease& observation) {
+  return "stfc-profiles-reopen-v1:" + observation.PhysicalIdentity();
+}
+Json ReadRecovery(const fs::path& file, const InstallationLease& observation) {
+  auto handle = RecoveryHandle(file);
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(handle.value, &size) || size.QuadPart <= 0 || size.QuadPart > RecoveryFileLimit)
+    Fail("invalid_recovery_intent", "The retained restart intent exceeds its supported size.");
+  std::vector<BYTE> encrypted(static_cast<std::size_t>(size.QuadPart));
+  DWORD count = 0;
+  if (!ReadFile(handle.value, encrypted.data(), static_cast<DWORD>(encrypted.size()), &count, nullptr)
+      || count != encrypted.size())
+    Fail("invalid_recovery_intent", "The retained restart intent could not be read.");
+  auto salt = RecoveryEntropy(observation);
+  DATA_BLOB input{static_cast<DWORD>(encrypted.size()),encrypted.data()};
+  DATA_BLOB entropy{static_cast<DWORD>(salt.size()),reinterpret_cast<BYTE*>(salt.data())};
+  RecoveryBlob plain;
+  if (!CryptUnprotectData(&input, nullptr, &entropy, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &plain.value)
+      || plain.value.cbData > RecoveryFileLimit)
+    Fail("invalid_recovery_intent", "The retained restart intent could not be authenticated for this installation and user.");
+  try { return Json::parse(plain.value.pbData, plain.value.pbData + plain.value.cbData); }
+  catch (...) { Fail("invalid_recovery_intent", "The retained restart intent is malformed."); }
+}
+void SaveRecovery(const fs::path& root, const InstallationLease& observation, const MaintenancePlan& plan) {
+  if (plan.recovery_id.empty()) return;
+  const auto file = RecoveryFile(root, observation, plan.recovery_id);
+  { auto existing = RecoveryHandle(file, true); }
+  const bool resolved = (plan.phase == "complete" || plan.phase == "applied")
+      && std::ranges::all_of(plan.sessions, [](const auto& row) {
+        return !row.reopen || row.phase == "started" || row.phase == "ready";
+      });
+  Json record{{"schema","stfc-profiles-reopen/v1"},{"recoveryId",plan.recovery_id},
+              {"physicalIdentity",observation.PhysicalIdentity()},
+              {"resolved",resolved},{"plan",detail::EncodeMaintenancePlan(plan)}};
+  auto text = record.dump();
+  struct Wipe { std::string& text; ~Wipe(){ if (!text.empty()) SecureZeroMemory(text.data(),text.size()); } } wipe{text};
+  if (text.size() > RecoveryFileLimit - 8192) Fail("size_limit", "The retained restart intent is too large.");
+  auto salt = RecoveryEntropy(observation);
+  DATA_BLOB input{static_cast<DWORD>(text.size()),reinterpret_cast<BYTE*>(text.data())};
+  DATA_BLOB entropy{static_cast<DWORD>(salt.size()),reinterpret_cast<BYTE*>(salt.data())};
+  RecoveryBlob protected_bytes;
+  if (!CryptProtectData(&input,L"STFC Profiles restart intent",&entropy,nullptr,nullptr,
+                        CRYPTPROTECT_UI_FORBIDDEN,&protected_bytes.value)
+      || protected_bytes.value.cbData > RecoveryFileLimit)
+    Fail("write_failed", "Could not protect the restart intent before changing sessions.");
+  const auto staged = file.parent_path() / (".reopen-writing-" + Token());
+  Handle output(CreateFileW(staged.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
+  DWORD written=0;
+  if (!output || !WriteFile(output.value,protected_bytes.value.pbData,protected_bytes.value.cbData,&written,nullptr)
+      || written != protected_bytes.value.cbData || !FlushFileBuffers(output.value))
+    Fail("write_failed", "Could not retain restart intent before changing sessions.");
+  output = {};
+  if (!MoveFileExW(staged.c_str(),file.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+    Fail("write_failed", "Could not publish the retained restart intent. Existing evidence was preserved.");
+  if (resolved) {
+    const auto done = file.parent_path() / ("reopen-complete-" + observation.Key() + "-" + plan.recovery_id + ".bin");
+    if (!MoveFileExW(file.c_str(),done.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+      Fail("write_failed", "Sessions completed, but their retained intent could not be archived.");
+  }
+}
+MaintenancePlan RecoveryPlan(const Json& record, const InstallationLease& observation, std::string_view id) {
+  if (record.value("schema",std::string{}) != "stfc-profiles-reopen/v1"
+      || record.value("recoveryId",std::string{}) != id
+      || record.value("physicalIdentity",std::string{}) != observation.PhysicalIdentity()
+      || !record.contains("resolved") || !record.at("resolved").is_boolean())
+    Fail("invalid_recovery_intent", "The retained restart intent does not match this installation.");
+  auto plan = Decode(record.at("plan").dump());
+  if (!SamePath(plan.game_directory,observation.Directory()) || plan.physical_identity != observation.PhysicalIdentity()
+      || plan.recovery_id != id || plan.sessions.empty())
+    Fail("invalid_recovery_intent", "The retained restart group is invalid.");
+  detail::CheckMaintenanceIntentCapacity(plan);
+  for (const auto& row:plan.sessions)
+    if (row.working_directory_identity.empty())
+      Fail("invalid_recovery_intent", "The retained working directory identity is missing.");
+  return plan;
+}
+void RefreshRecoveryRows(MaintenancePlan& plan, const std::vector<MaintenanceSession>& current) {
+  if (std::ranges::any_of(current,[](const auto& live){return live.phase=="needs-attention";}))
+    Fail("maintenance_route_unknown", "A live session needs inspection before interrupted sessions can reopen.");
+  std::vector<bool> used(current.size());
+  for (auto& row:plan.sessions) {
+    row.phase="stopped"; row.message.clear(); row.reopen=true;
+    row.restarted_process_id=0; row.restarted_started=0;
+    for (std::size_t i=0;i<current.size();++i) {
+      const auto& live=current[i];
+      const bool route = !row.profile_id.empty() ? row.profile_id==live.profile_id
+        : live.profile_id.empty() && row.arguments==live.arguments && SamePath(row.working_directory,live.working_directory);
+      if (used[i] || !route) continue;
+      used[i]=true; row.phase="ready"; row.reopen=false;
+      row.restarted_process_id=live.process_id; row.restarted_started=live.started;
+      row.message="Already running; this session will stay open.";
+      break;
+    }
+  }
+  plan.phase="preview";
+  plan.message="Review this retained group before reopening stopped sessions. No running game will close.";
+}
+#endif
 } // namespace
 
 #if _WIN32
+bool ProfileRequestedByLiveProcess(std::string_view id) {
+  if (!ValidId(id)) Fail("invalid_profile_id","The profile identifier is invalid.");
+  Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0));
+  PROCESSENTRY32W entry{sizeof(entry)};
+  if (!snapshot || !Process32FirstW(snapshot.value,&entry))
+    Fail("process_unobservable","Could not inspect game processes before profile repair.");
+  do {
+    if (CompareStringOrdinal(entry.szExeFile,-1,L"prime.exe",-1,TRUE)!=CSTR_EQUAL) continue;
+    Handle identity(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,entry.th32ProcessID));
+    if (!identity) {
+      if (GetLastError()==ERROR_INVALID_PARAMETER) continue;
+      Fail("process_unobservable","A game process owner cannot be inspected before profile repair.");
+    }
+    if (WaitForSingleObject(identity.value,0)==WAIT_OBJECT_0 || !CurrentUserProcess(identity.value)) continue;
+    const auto started=Started(identity.value);
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_QUERY_INFORMATION|PROCESS_VM_READ|SYNCHRONIZE,
+                                FALSE,entry.th32ProcessID));
+    if (!process) {
+      if (WaitForSingleObject(identity.value,0)==WAIT_OBJECT_0) continue;
+      Fail("process_unobservable","A current-user game's profile request cannot be inspected safely.");
+    }
+    if (Started(process.value)!=started)
+      Fail("process_unobservable","A game process changed during profile repair inspection.");
+    MaintenanceSession row;
+    try { Route(process.value,row,false); }
+    catch (...) {
+      if (WaitForSingleObject(identity.value,0)==WAIT_OBJECT_0) continue;
+      throw;
+    }
+    if (WaitForSingleObject(identity.value,0)==WAIT_OBJECT_0) continue;
+    if (row.profile_id==id) return true;
+  } while (Process32NextW(snapshot.value,&entry));
+  if (GetLastError()!=ERROR_NO_MORE_FILES)
+    Fail("process_unobservable","The game process inspection was incomplete.");
+  return false;
+}
 std::vector<MaintenanceSession> ObserveInstallationSessions(const fs::path& root, const fs::path& game) {
   InstallationLease observed(root, game, false, true);
   return Inventory(root, observed.Directory(), observed.PhysicalIdentity(), true);
@@ -550,14 +752,17 @@ std::vector<MaintenanceSession> ObserveInstallationSessions(const fs::path& root
 struct MaintenanceCoordinator::Impl {
   fs::path root;
   MaintenancePlan plan;
-  std::string authorization;
-  bool reserved = false, continuation = false, imported = false;
+  std::string authorization, reviewed_recovery;
+  bool reserved = false, continuation = false, imported = false, reopen_recovery = false;
   std::unique_ptr<InstallationLease> observation;
   std::vector<std::unique_ptr<InstallationLease>> working_directory_pins;
 #if _WIN32
   std::unique_ptr<Gate> gate;
 #endif
   void Notify(const MaintenanceProgress& cb) {
+#if _WIN32
+    if (reserved && !plan.recovery_id.empty()) SaveRecovery(root, *observation, plan);
+#endif
     if (cb)
       cb(plan);
   }
@@ -578,6 +783,8 @@ void MaintenanceCoordinator::Refresh() {
   if (impl_->reserved)
     Fail("invalid_operation", "A confirmed maintenance plan cannot be refreshed.");
 #if _WIN32
+  if (impl_->reopen_recovery)
+    Fail("invalid_operation", "Review the retained restart intent again to refresh recovery.");
   impl_->plan.sessions = Inventory(impl_->root, impl_->plan.game_directory, impl_->plan.physical_identity);
 #else
   Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
@@ -596,6 +803,11 @@ void MaintenanceCoordinator::SelectStoppedForReopen() {
   if (!impl_->reserved || impl_->continuation)
     Fail("invalid_operation", "Only the confirmed owner can select stopped sessions for recovery.");
   impl_->gate->Authorize(impl_->authorization);
+  if (impl_->reopen_recovery) {
+    auto fresh=impl_->plan;
+    RefreshRecoveryRows(fresh,Inventory(impl_->root,fresh.game_directory,fresh.physical_identity));
+    impl_->plan=std::move(fresh); impl_->Notify({}); return;
+  }
   for (auto& row : impl_->plan.sessions) {
     if (row.phase == "started" || row.phase == "ready" || row.restarted_process_id)
       continue;
@@ -605,6 +817,7 @@ void MaintenanceCoordinator::SelectStoppedForReopen() {
       row.message.clear();
     }
   }
+  impl_->Notify({});
 #else
   Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
 #endif
@@ -623,6 +836,8 @@ void MaintenanceCoordinator::Reserve() {
 #if _WIN32
   if (impl_->reserved)
     Fail("invalid_operation", "This maintenance plan is already reserved.");
+  if (impl_->reopen_recovery)
+    Fail("invalid_operation", "Retained intent requires fresh reopen-only confirmation.");
   detail::CheckMaintenanceIntentCapacity(impl_->plan);
   (void)ExportPlan();
   auto gate = std::make_unique<Gate>(impl_->plan.game_directory);
@@ -641,21 +856,26 @@ void MaintenanceCoordinator::Reserve() {
       Fail("maintenance_route_unknown", a.message);
   }
   std::vector<std::unique_ptr<InstallationLease>> pins;
-  for (const auto& row : current)
-    pins.push_back(std::make_unique<InstallationLease>(impl_->root, row.working_directory, false, true));
+  for (std::size_t i=0;i<current.size();++i) {
+    auto pin = std::make_unique<InstallationLease>(impl_->root, current[i].working_directory, false, true);
+    impl_->plan.sessions[i].working_directory_identity = pin->PhysicalIdentity();
+    pins.push_back(std::move(pin));
+  }
   impl_->working_directory_pins = std::move(pins);
   impl_->authorization = Token();
   gate->Write(impl_->authorization);
   impl_->gate = std::move(gate);
   impl_->reserved = true;
   impl_->plan.phase = "reserved";
+  if (!impl_->plan.sessions.empty()) impl_->plan.recovery_id=Token();
+  impl_->Notify({}); // Durable intent must exist before the first close request.
 #else
   Fail("unsupported_platform", "Session maintenance is not qualified for this platform.");
 #endif
 }
 void MaintenanceCoordinator::AdoptContinuation(std::string_view authorization) {
 #if _WIN32
-  if (impl_->reserved)
+  if (impl_->reserved || impl_->reopen_recovery)
     Fail("invalid_operation", "The coordinator already owns a reservation.");
   auto gate = std::make_unique<Gate>(impl_->plan.game_directory);
   if (gate->Lock(false))
@@ -672,7 +892,7 @@ void MaintenanceCoordinator::AdoptContinuation(std::string_view authorization) {
 void MaintenanceCoordinator::Close(const MaintenanceProgress& progress, const std::atomic_bool* cancel,
                                    std::chrono::seconds timeout) {
 #if _WIN32
-  if (!impl_->reserved || impl_->continuation)
+  if (!impl_->reserved || impl_->continuation || impl_->reopen_recovery)
     Fail("invalid_operation", "Only a confirmed maintenance owner may close sessions.");
   detail::CheckMaintenanceIntentCapacity(impl_->plan);
   (void)ExportPlan();
@@ -738,7 +958,7 @@ void MaintenanceCoordinator::Close(const MaintenanceProgress& progress, const st
 }
 void MaintenanceCoordinator::WithStoppedInstallation(const std::function<void(const InstallationLease&)>& action,
                                                      const MaintenanceProgress& progress) {
-  if (!impl_->reserved)
+  if (!impl_->reserved || impl_->reopen_recovery)
     Fail("invalid_operation", "The maintenance plan is not confirmed.");
 #if _WIN32
   if (!Inventory(impl_->root, impl_->plan.game_directory, impl_->plan.physical_identity).empty())
@@ -772,6 +992,14 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& progress, bool r
     // failed row followed by more attempted launches.
     impl_->gate->Authorize(impl_->authorization);
     try {
+      if (impl_->reopen_recovery) {
+        auto fresh=impl_->plan;
+        RefreshRecoveryRows(fresh,Inventory(impl_->root,impl_->plan.game_directory,impl_->plan.physical_identity));
+        const auto index=static_cast<std::size_t>(&row-impl_->plan.sessions.data());
+        if (fresh.sessions[index].phase=="ready") {
+          row=std::move(fresh.sessions[index]); impl_->Notify(progress); continue;
+        }
+      }
       if (row.restarted_process_id) {
         Handle child(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, row.restarted_process_id));
         if (child && WaitForSingleObject(child.value, 0) == WAIT_TIMEOUT) {
@@ -784,7 +1012,7 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& progress, bool r
         row.restarted_process_id = 0;
         row.restarted_started = 0;
       }
-      if (Captured(row)) {
+      if (!impl_->reopen_recovery && Captured(row)) {
         row.message = "The original session is still running.";
         continue;
       }
@@ -821,15 +1049,17 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& progress, bool r
         for (const auto& a : row.arguments)
           command += L" " + Quote(Path(a).native());
         auto environment = detail::MaintenanceChildEnvironment(impl_->authorization);
-        STARTUPINFOW startup{sizeof(startup)};
+        StartupJob startup;
         PROCESS_INFORMATION child{};
         if (!CreateProcessW(row.executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED, environment.data(),
-                            row.working_directory.c_str(), &startup, &child))
+                            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT, environment.data(),
+                            row.working_directory.c_str(), &startup.startup.StartupInfo, &child))
           Fail("launch_failed", "Windows could not restart the ordinary session.");
         Handle process(child.hProcess), thread(child.hThread);
         row.restarted_process_id = child.dwProcessId;
         row.restarted_started = Started(process.value);
+        try { impl_->Notify(progress); }
+        catch (...) { TerminateProcess(process.value,190); throw; }
         Handle admitted(
             CreateEventW(nullptr, TRUE, FALSE, AdmissionEvent(impl_->authorization, child.dwProcessId).c_str()));
         if (!admitted || GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -847,6 +1077,7 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& progress, bool r
                outcome == WAIT_OBJECT_0 + 1
                    ? "The ordinary game exited during startup."
                    : "The ordinary game did not confirm installation admission. Inspect it before retrying.");
+        startup.Admit();
         row.phase = "started";
       }
     } catch (const std::exception& error) {
@@ -866,11 +1097,15 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& progress, bool r
 }
 std::string MaintenanceCoordinator::ExportPlan() const { return detail::SerializeMaintenancePlan(impl_->plan); }
 void MaintenanceCoordinator::ImportPlan(std::string_view serialized) {
+  if (impl_->reopen_recovery)
+    Fail("invalid_operation", "A recovery preview cannot import shutdown or replacement intent.");
   auto plan = Decode(serialized);
   detail::CheckMaintenanceIntentCapacity(plan);
   if (plan.game_directory != impl_->plan.game_directory || plan.physical_identity != impl_->plan.physical_identity)
     Fail("installation_changed", "The restart plan belongs to a different installation.");
   if (impl_->reserved && (!impl_->continuation || impl_->imported)) {
+    if (plan.recovery_id != impl_->plan.recovery_id)
+      Fail("invalid_maintenance_plan", "The retained restart intent changed.");
     if (plan.sessions.size() != impl_->plan.sessions.size())
       Fail("invalid_maintenance_plan", "The confirmed restart targets changed.");
     for (std::size_t i = 0; i < plan.sessions.size(); ++i) {
@@ -878,7 +1113,7 @@ void MaintenanceCoordinator::ImportPlan(std::string_view serialized) {
       const auto& b = impl_->plan.sessions[i];
       if (a.process_id != b.process_id || a.started != b.started || a.executable != b.executable ||
           a.working_directory != b.working_directory || a.arguments != b.arguments || a.profile_id != b.profile_id ||
-          a.reopen != b.reopen || a.label != b.label)
+          a.reopen != b.reopen || a.label != b.label || a.working_directory_identity != b.working_directory_identity)
         Fail("invalid_maintenance_plan", "The confirmed restart targets changed.");
     }
   }
@@ -890,6 +1125,101 @@ void MaintenanceCoordinator::ImportPlan(std::string_view serialized) {
   }
   impl_->plan = std::move(plan);
   impl_->imported = true;
+  impl_->Notify({});
+}
+std::vector<MaintenanceRecoveryIntent> MaintenanceCoordinator::InterruptedReopenIntents() const {
+#if _WIN32
+  std::vector<std::pair<fs::file_time_type,MaintenanceRecoveryIntent>> found;
+  const auto prefix=RecoveryPrefix(*impl_->observation);
+  for (const auto& file:fs::directory_iterator(impl_->root/".locks")) {
+    const auto name=file.path().filename().string();
+    if (!name.starts_with(prefix) || !name.ends_with(".bin")) continue;
+    const auto id=name.substr(prefix.size(),name.size()-prefix.size()-4);
+    if (!TokenShape(id)) continue;
+    if (found.size()>=256) Fail("size_limit","Too many interrupted restart groups need inspection.");
+    MaintenanceRecoveryIntent intent; intent.id=id;
+    try {
+      const auto record=ReadRecovery(file.path(),*impl_->observation);
+      const auto plan=RecoveryPlan(record,*impl_->observation,id);
+      if (record.at("resolved").get<bool>()) continue;
+      intent.phase=plan.phase; intent.session_count=plan.sessions.size();
+    } catch (const std::exception& error) { intent.problem=detail::MaintenanceDiagnostic(error.what()); }
+    std::error_code error;
+    const auto modified=fs::last_write_time(file.path(),error);
+    found.emplace_back(error ? fs::file_time_type::min() : modified,std::move(intent));
+  }
+  std::sort(found.begin(),found.end(),[](const auto& a,const auto& b){return a.first>b.first;});
+  std::vector<MaintenanceRecoveryIntent> result;
+  for (auto& entry:found) result.push_back(std::move(entry.second));
+  return result;
+#else
+  Fail("unsupported_platform","Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::ReviewInterruptedReopen(std::string_view recovery_id) {
+#if _WIN32
+  if (impl_->reserved) Fail("invalid_operation","Release current maintenance before reviewing interrupted sessions.");
+  Gate gate(impl_->plan.game_directory);
+  if (!gate.Lock(false)) Fail("maintenance_busy","Another maintenance owner is still active.");
+  const auto record=ReadRecovery(RecoveryFile(impl_->root,*impl_->observation,recovery_id),*impl_->observation);
+  if (record.value("resolved",false)) Fail("invalid_recovery_intent","This restart group has already completed.");
+  auto plan=RecoveryPlan(record,*impl_->observation,recovery_id);
+  for (const auto& row:plan.sessions) {
+    InstallationLease cwd(impl_->root,row.working_directory,false,true);
+    if (cwd.PhysicalIdentity()!=row.working_directory_identity)
+      Fail("installation_changed","A retained working directory has changed. Inspect it before reopening.");
+  }
+  impl_->reviewed_recovery=detail::SerializeMaintenancePlan(plan);
+  RefreshRecoveryRows(plan,Inventory(impl_->root,plan.game_directory,plan.physical_identity));
+  impl_->plan=std::move(plan); impl_->reopen_recovery=true; impl_->imported=false;
+#else
+  Fail("unsupported_platform","Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::ReserveReopenRecovery() {
+#if _WIN32
+  if (impl_->reserved || !impl_->reopen_recovery)
+    Fail("invalid_operation","Review interrupted sessions before confirming their reopening.");
+  auto gate=std::make_unique<Gate>(impl_->plan.game_directory);
+  if (!gate->Lock(true)) Fail("maintenance_busy","Another maintenance operation owns this installation.");
+  const auto record=ReadRecovery(RecoveryFile(impl_->root,*impl_->observation,impl_->plan.recovery_id),*impl_->observation);
+  auto fresh=RecoveryPlan(record,*impl_->observation,impl_->plan.recovery_id);
+  if (record.value("resolved",false) || detail::SerializeMaintenancePlan(fresh)!=impl_->reviewed_recovery)
+    Fail("sessions_changed","The retained group changed. Review interrupted sessions again.");
+  RefreshRecoveryRows(fresh,Inventory(impl_->root,fresh.game_directory,fresh.physical_identity));
+  std::vector<std::unique_ptr<InstallationLease>> pins;
+  for (std::size_t i=0;i<fresh.sessions.size();++i) {
+    auto& row=fresh.sessions[i]; const auto& approved=impl_->plan.sessions[i];
+    if (row.phase!=approved.phase || row.restarted_process_id!=approved.restarted_process_id
+        || row.restarted_started!=approved.restarted_started)
+      Fail("sessions_changed","Running sessions changed. Review interrupted sessions again.");
+    auto pin=std::make_unique<InstallationLease>(impl_->root,row.working_directory,false,true);
+    if (pin->PhysicalIdentity()!=row.working_directory_identity)
+      Fail("installation_changed","A retained working directory changed before confirmation.");
+    pins.push_back(std::move(pin));
+    if (row.phase!="ready") row.reopen=approved.reopen;
+  }
+  impl_->authorization=Token(); gate->Write(impl_->authorization);
+  impl_->gate=std::move(gate); impl_->working_directory_pins=std::move(pins);
+  impl_->plan=std::move(fresh); impl_->plan.phase="reserved"; impl_->reserved=true;
+  impl_->Notify({});
+#else
+  Fail("unsupported_platform","Session maintenance is not qualified for this platform.");
+#endif
+}
+void MaintenanceCoordinator::DiscardInterruptedReopen(std::string_view recovery_id) {
+#if _WIN32
+  if (impl_->reserved) Fail("invalid_operation","Release current maintenance before dismissing retained intent.");
+  Gate gate(impl_->plan.game_directory);
+  if (!gate.Lock(true)) Fail("maintenance_busy","Another maintenance owner is still active.");
+  const auto file=RecoveryFile(impl_->root,*impl_->observation,recovery_id);
+  { auto original=RecoveryHandle(file); }
+  const auto retained=file.parent_path()/("reopen-dismissed-"+impl_->observation->Key()+"-"+std::string(recovery_id)+".bin");
+  if (!MoveFileExW(file.c_str(),retained.c_str(),MOVEFILE_WRITE_THROUGH))
+    Fail("write_failed","The restart intent could not be dismissed. Its evidence was preserved.");
+#else
+  Fail("unsupported_platform","Session maintenance is not qualified for this platform.");
+#endif
 }
 std::string MaintenanceAuthorizationFromEnvironment() {
 #if _WIN32

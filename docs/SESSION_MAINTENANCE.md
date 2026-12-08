@@ -75,6 +75,43 @@ Failed restarts retain the reservation until retry or explicit window closure.
 Closing the owner invalidates any continuation; every queued launch checks that
 the exclusive maintenance gate and its exact owning process are still live.
 
+## Interrupted session reopening
+
+Before the first close request, the Windows coordinator durably retains the
+exact captured group under an opaque recovery ID. The record is authenticated
+and encrypted for the current OS user and physical installation. It contains
+bounded launch intent and progress, without the reservation token. Separate
+operations retain separate records, so a later update cannot overwrite an
+older interrupted group. Successful or explicitly dismissed records are retained
+as non-actionable evidence.
+
+`InterruptedReopenIntents` lists retained groups, including explicit diagnostics
+for damaged records. `ReviewInterruptedReopen(id)` authenticates one group and
+observes current sessions. A named profile already running remains running;
+ordinary sessions match their supported argument route and working directory.
+Only missing members of that captured group are offered. A changed physical
+installation or working-directory identity is rejected. Saved profiles that
+were not captured are never added.
+
+The host presents this fresh preview and obtains explicit confirmation before
+calling `ReserveReopenRecovery`. That call acquires a new reservation with a
+new token and rechecks the record and live identities. Changes require another
+review. This reservation permits reopening only: `Close`, installation callbacks,
+continuation adoption and plan import cannot turn retained intent into authority
+to shut down games or replace files. The queue rechecks for existing live
+members before launching, preserving progress after partial closure or reopening.
+
+Ordinary replacement children enter a private startup job atomically with process
+creation. If the controller dies before admission, Windows closes only that owned,
+unadmitted child instead of leaving an invisible suspended process. The job's
+termination policy is disabled after the child's installation admission succeeds.
+This does not change close-timeout behavior for pre-existing game sessions.
+
+`DiscardInterruptedReopen(id)` is an explicit preserve-first dismissal. It requires
+that no maintenance owner is active and retains the original file under a
+non-actionable name. Damaged or unauthenticatable data is never treated as a
+command, a default profile selection or permission to terminate a process.
+
 ## Producer handoff after an update
 
 Plans use the bounded `stfc-profiles-maintenance/v1` schema. A serialized plan

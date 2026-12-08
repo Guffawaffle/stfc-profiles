@@ -28,6 +28,10 @@ const MaintenancePlan& MaintenanceCoordinator::Plan() const noexcept { return im
 void MaintenanceCoordinator::Refresh() { throw std::runtime_error("Unexpected session refresh."); }
 void MaintenanceCoordinator::SetReopen(bool) { throw std::runtime_error("Unexpected session reopen selection."); }
 void MaintenanceCoordinator::SelectStoppedForReopen() { throw std::runtime_error("Unexpected session recovery."); }
+std::vector<MaintenanceRecoveryIntent> MaintenanceCoordinator::InterruptedReopenIntents() const { throw std::runtime_error("Unexpected interrupted-session inspection."); }
+void MaintenanceCoordinator::ReviewInterruptedReopen(std::string_view) { throw std::runtime_error("Unexpected interrupted-session review."); }
+void MaintenanceCoordinator::ReserveReopenRecovery() { throw std::runtime_error("Unexpected interrupted-session reservation."); }
+void MaintenanceCoordinator::DiscardInterruptedReopen(std::string_view) { throw std::runtime_error("Unexpected interrupted-session dismissal."); }
 void MaintenanceCoordinator::Reserve() { throw std::runtime_error("Unexpected session reservation."); }
 void MaintenanceCoordinator::Release() { throw std::runtime_error("Unexpected session release."); }
 void MaintenanceCoordinator::Close(const MaintenanceProgress&, const std::atomic_bool*, std::chrono::seconds) {

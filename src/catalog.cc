@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -492,17 +493,18 @@ std::string SelectedGame(const fs::path& root, const Json& request, const Json& 
   return Game(request.value("gameDirectory",metadata.value("gameDirectory",std::string{})));
 }
 struct Entry { Json metadata; Json public_data; std::string revision; fs::path directory; };
-Entry Load(const fs::path& root, std::string_view id, bool archived)
+Entry Load(const fs::path& root, std::string_view id, bool archived, bool inspect_pending = false,
+           const fs::path& inspected_directory = {}, const std::optional<std::string>& inspected_metadata = std::nullopt)
 {
   ValidateId(id);
   const auto active = root / "profiles" / id, inactive = root / "archives" / id;
   if (fs::exists(active) && fs::exists(inactive))
     Fail("duplicate_id", "The same ID exists in both active and archived profiles.");
-  const auto directory = archived ? inactive : active;
+  const auto directory = inspected_directory.empty() ? (archived ? inactive : active) : inspected_directory;
   if (!fs::exists(directory)) Fail(archived ? "archived_profile_missing" : "profile_missing",
       archived ? "The archived profile was not found." : "The active profile was not found; restore an archived profile before launching.");
   Plain(directory, true);
-  const auto raw = Read(directory / "metadata.json");
+  const auto raw = inspected_metadata ? *inspected_metadata : Read(directory / "metadata.json");
   const auto metadata = Parse(raw);
   if (!metadata.is_object() || !metadata.contains("schemaVersion")
       || !metadata.contains("name") || !metadata["name"].is_string())
@@ -536,7 +538,7 @@ Entry Load(const fs::path& root, std::string_view id, bool archived)
   if (!preferred.empty()) ValidateId(preferred);
   // Unresolved interrupted metadata writes must be inspected before mutation.
   for (const auto& file : fs::directory_iterator(directory))
-    if (Utf8(file.path().filename()).starts_with(".write-"))
+    if (!inspect_pending && Utf8(file.path().filename()).starts_with(".write-"))
       Fail("interrupted_write", "An interrupted metadata write needs inspection: " + Utf8(file.path()));
   const auto revision = Hash(std::string(archived ? "archived\n" : "active\n") + raw);
   Json projection{{"id", id}, {"name", metadata["name"]}, {"gameDirectory", game},
@@ -759,6 +761,48 @@ void Inactive(const fs::path& root, std::string_view id, std::string_view receip
     Fail("browser_running", "Quit this profile's isolated browser before changing its directory state or relaunching.");
 #endif
 }
+bool RecoveryProfileRequested(std::string_view id)
+{
+#if _WIN32
+  return ProfileRequestedByLiveProcess(id);
+#else
+  const auto user = static_cast<std::uint32_t>(geteuid());
+  const auto needed = proc_listpids(PROC_UID_ONLY, user, nullptr, 0);
+  if (needed <= 0 || needed > 1024 * 1024) Fail("process_unobservable", "Could not inspect game processes before recovery.");
+  std::vector<pid_t> pids(static_cast<size_t>(needed)/sizeof(pid_t)+128);
+  const int capacity = static_cast<int>(pids.size()*sizeof(pid_t));
+  const int bytes = proc_listpids(PROC_UID_ONLY, user, pids.data(), capacity);
+  if (bytes <= 0 || bytes >= capacity || bytes % sizeof(pid_t)) Fail("process_unobservable", "The recovery process list is incomplete.");
+  for (size_t index=0; index<static_cast<size_t>(bytes)/sizeof(pid_t); ++index) {
+    if (pids[index]<=0) continue;
+    char path[PROC_PIDPATHINFO_MAXSIZE]{};
+    if (proc_pidpath(pids[index],path,sizeof(path))<=0) {
+      char name[1024]{};
+      if (proc_name(pids[index],name,sizeof(name))>0 && std::string_view("Star Trek Fleet Command").starts_with(name))
+        Fail("process_unobservable", "A game process cannot be inspected before recovery.");
+      continue;
+    }
+    if (Path(path).filename()!="Star Trek Fleet Command") continue;
+    const auto before=Process(pids[index],"recovery.before-arguments",true); if(before.is_null())continue;
+    int mib[]{CTL_KERN,KERN_PROCARGS2,pids[index]};size_t size=0;
+    if(sysctl(mib,3,nullptr,&size,nullptr,0)!=0||size<sizeof(int)||size>1024*1024)
+      Fail("process_unobservable","Could not inspect a game's requested profile.");
+    std::vector<char> buffer(size);
+    if(sysctl(mib,3,buffer.data(),&size,nullptr,0)!=0||size>buffer.size())Fail("process_unobservable","Game arguments changed during recovery inspection.");
+    const auto requested=detail::ActivityProfile(detail::MacActivityArguments(std::string_view(buffer.data(),size)));
+    const auto after=Process(pids[index],"recovery.after-arguments",true);if(after.is_null())continue;
+    if(!Same(before,after))Fail("process_unobservable","Game identity changed during recovery inspection.");
+    if(requested==id)return true;
+  }
+  return false;
+#endif
+}
+void RecoveryInactive(const fs::path& root, std::string_view id)
+{
+  if (RecoveryProfileRequested(id)) Fail("profile_running", "Close this profile's game before repairing its data.");
+  Inactive(root,id,"recovery.preflight.receipt","recovery.preflight.browser");
+}
+#include "catalog_recovery.inc"
 Json Sessions(const fs::path& root)
 {
   Json sessions = Json::array(), issues = Json::array();
@@ -1235,6 +1279,26 @@ const fs::path& InstallationLease::Directory() const { return impl_->directory; 
 const std::string& InstallationLease::Key() const { return impl_->key; }
 const std::string& InstallationLease::PhysicalIdentity() const { return impl_->physical_identity; }
 bool InstallationLease::Owns() const noexcept { return impl_ && impl_->access.Owns(); }
+struct ProfileRepairLease::Impl {
+  fs::path root, directory; std::string id; Lock writer, data;
+};
+ProfileRepairLease::ProfileRepairLease(const fs::path& requested, std::string_view id) : impl_(std::make_unique<Impl>())
+{
+  ValidateId(id); impl_->root = CatalogRoot(requested); impl_->id = id;
+  Lock catalog(impl_->root / ".locks" / "catalog.lock", false, true);
+  const auto entry = Load(impl_->root, id, false); Isolated(entry.metadata);
+  impl_->directory = entry.directory;
+  impl_->writer = Lock(impl_->root / ".locks" / (std::string(id) + ".lock"), false);
+  impl_->data = Lock(impl_->root / ".locks" / (std::string(id) + ".data.lock"), false);
+  RecoveryInactive(impl_->root, id);
+}
+ProfileRepairLease::~ProfileRepairLease() = default;
+ProfileRepairLease::ProfileRepairLease(ProfileRepairLease&&) noexcept = default;
+ProfileRepairLease& ProfileRepairLease::operator=(ProfileRepairLease&&) noexcept = default;
+const fs::path& ProfileRepairLease::Root() const { return impl_->root; }
+const fs::path& ProfileRepairLease::Directory() const { return impl_->directory; }
+const std::string& ProfileRepairLease::Id() const { return impl_->id; }
+bool ProfileRepairLease::Owns() const noexcept { return impl_ && impl_->writer.Owns() && impl_->data.Owns(); }
 struct SessionLease::Impl {
   fs::path root, directory; std::string id, display_name; Lock writer; Json identity;
   std::unique_ptr<InstallationLease> installation;
@@ -1468,8 +1532,38 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
         Fail("api_version", "Ordinary profile launch requires the typed catalog API version 2.");
       return (operation == "launch-ordinary" ? LaunchOrdinary(root, request) : Launch(root, request)).dump();
     }
+    if (operation == "inspect-preferences" || operation == "restore-preferences") {
+      if (api_version != 2) Fail("api_version", "Preference recovery requires catalog API version 2.");
+      const auto id = request.at("id").get<std::string>();
+      ProfileRepairLease lease(root, id);
+      const auto inspected = ProfilePrefsStore::InspectRecovery(root, id, lease);
+      // Bind confirmation to encrypted bytes, not account details or timestamps.
+      std::string bytes;
+      for (const auto* file : {"player_prefs.bin", "player_prefs.bin.bak"}) {
+        const auto path = lease.Directory() / file;
+        if (fs::exists(path)) {
+          bytes += std::string(file) + ":" + RecoveryFileObservation(path) + "\n";
+        } else bytes += std::string(file) + ":missing\n";
+      }
+      const auto revision = Hash(bytes);
+      if (operation == "restore-preferences") {
+        if (!request.value("confirmed", false)) Fail("confirmation_required", "Confirm replacement with the retained preference backup.");
+        if (request.value("expectedRevision", std::string{}) != revision) Fail("stale_revision", "Preferences changed; inspect the backup again.");
+        const auto preserved = ProfilePrefsStore::RestoreBackup(root, id, lease);
+        return Json{{"apiVersion", 2}, {"ok", true}, {"restored", true}, {"preservedAt", Utf8(preserved)}}.dump();
+      }
+      return Json{{"apiVersion", 2}, {"ok", true}, {"revision", revision},
+          {"primaryPresent", inspected.primaryPresent}, {"primaryValid", inspected.primaryValid},
+          {"backupPresent", inspected.backupPresent}, {"backupValid", inspected.backupValid},
+          {"backupMatchesPrimary", inspected.backupMatchesPrimary},
+          {"primaryProblem", inspected.primaryProblem}, {"backupProblem", inspected.backupProblem}}.dump();
+    }
     Lock catalog(root / ".locks" / "catalog.lock", false, true);
     const bool archived = request.value("archived", false);
+    if (operation == "inspect-recovery" || operation == "repair-catalog") {
+      if (api_version != 2) Fail("api_version", "Catalog recovery requires catalog API version 2.");
+      return (operation == "inspect-recovery" ? InspectCatalogRecovery(root) : RepairCatalog(root, request)).dump();
+    }
     if (operation == "installations" || operation == "register-installation" || operation == "installation-paths") {
       if (api_version != 2) Fail("api_version", "Installation registration requires typed catalog API version 2.");
       if (operation == "installations") return InstallationRegistrations(root).dump();

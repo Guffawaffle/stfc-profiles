@@ -5,6 +5,8 @@
 #include <array>
 #include <algorithm>
 #include <bit>
+#include <atomic>
+#include <chrono>
 #include <limits>
 #include <span>
 #include <stdexcept>
@@ -33,6 +35,20 @@ void ValidateArtifact(const std::filesystem::path& file)
   const auto attributes=GetFileAttributesW(file.c_str());
   if (attributes==INVALID_FILE_ATTRIBUTES || (attributes&FILE_ATTRIBUTE_REPARSE_POINT))
     throw std::runtime_error("profile preference artifact is unavailable or redirected");
+#endif
+}
+void ValidateImportDirectory(const std::filesystem::path& staging, std::string_view id)
+{
+  if (!ValidId(id) || staging.filename() != ".import-" + std::string(id)
+      || staging.parent_path().filename() != "profiles")
+    throw std::runtime_error("import requires a private catalog staging directory");
+  const auto status = std::filesystem::symlink_status(staging);
+  if (!std::filesystem::is_directory(status) || std::filesystem::is_symlink(status))
+    throw std::runtime_error("import staging must be an ordinary directory");
+#if _WIN32
+  const auto attributes = GetFileAttributesW(staging.c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+    throw std::runtime_error("import staging must not be redirected");
 #endif
 }
 
@@ -112,33 +128,19 @@ private:
 
 ProfilePrefsStore::ProfilePrefsStore(const std::filesystem::path& root, std::string_view id,
                                      ProfileOpenMode mode, SessionLease& lease)
-  : lease_(&lease), id_(id)
+  : ProfilePrefsStore(root, id, &lease, nullptr)
 {
-  std::error_code root_error;
-  const bool root_matches = lease.Owns()
-      && root.native().find(std::filesystem::path::value_type{}) == root.native().npos
-      && std::filesystem::equivalent(root, lease.Root(), root_error) && !root_error;
-  if ((mode != ProfileOpenMode::New && mode != ProfileOpenMode::Resume && mode != ProfileOpenMode::Existing)
-      || !ValidId(id) || !lease.Owns() || lease.Id() != id
-      || !root_matches)
-    throw std::runtime_error("preference store requires the matching live profile lease");
+  if (mode != ProfileOpenMode::New && mode != ProfileOpenMode::Resume && mode != ProfileOpenMode::Existing)
+    throw std::runtime_error("invalid profile preference open mode");
   if (lease.PreferencesInitialized() && mode != ProfileOpenMode::Existing)
     throw std::runtime_error("established profile requires Existing preference mode");
-  profile_id_.assign(id.begin(), id.end());
-  const auto directory = lease.Directory();
-  if (!std::filesystem::is_directory(directory))
-    throw std::runtime_error("active profile directory is unavailable");
-  file_path_ = directory / "player_prefs.bin";
-  initialized_path_ = directory / "player_prefs.bin.initialized";
-  file_exists_ = std::filesystem::exists(file_path_);
-  initialized_ = std::filesystem::exists(initialized_path_);
   auto backup = file_path_;
   backup += ".bak";
   for (const auto& artifact : {file_path_,initialized_path_,backup}) ValidateArtifact(artifact);
   if (mode == ProfileOpenMode::New) {
     if (file_exists_ || initialized_ || std::filesystem::exists(backup))
       InvalidStore();
-    for (const auto& entry : std::filesystem::directory_iterator(directory))
+    for (const auto& entry : std::filesystem::directory_iterator(file_path_.parent_path()))
       if (entry.path().filename().string().starts_with("player_prefs.bin.tmp."))
         InvalidStore();
   } else {
@@ -153,15 +155,102 @@ ProfilePrefsStore::ProfilePrefsStore(const std::filesystem::path& root, std::str
     }
     if (file_exists_ && std::filesystem::exists(backup))
       detail::ErasePrefsFile(backup);
-    for (const auto& entry : std::filesystem::directory_iterator(directory))
+    for (const auto& entry : std::filesystem::directory_iterator(file_path_.parent_path()))
       if (entry.path().filename().string().starts_with("player_prefs.bin.tmp."))
         detail::ErasePrefsFile(entry.path());
   }
 }
 
+ProfilePrefsStore::ProfilePrefsStore(const std::filesystem::path& root, std::string_view id,
+                                     SessionLease* session, ProfileRepairLease* repair)
+  : lease_(session), repair_lease_(repair), id_(id)
+{
+  const bool owns = session ? session->Owns() : repair && repair->Owns();
+  if (!owns || (session && repair))
+    throw std::runtime_error("preference store requires exclusive profile ownership");
+  const auto& lease_root = session ? session->Root() : repair->Root();
+  const auto& lease_id = session ? session->Id() : repair->Id();
+  const auto& directory = session ? session->Directory() : repair->Directory();
+  std::error_code root_error;
+  const bool root_matches = root.native().find(std::filesystem::path::value_type{}) == root.native().npos
+      && std::filesystem::equivalent(root, lease_root, root_error) && !root_error;
+  if (!ValidId(id) || lease_id != id
+      || !root_matches)
+    throw std::runtime_error("preference store requires the matching live profile lease");
+  profile_id_.assign(id.begin(), id.end());
+  if (!std::filesystem::is_directory(directory))
+    throw std::runtime_error("active profile directory is unavailable");
+  file_path_ = directory / "player_prefs.bin";
+  initialized_path_ = directory / "player_prefs.bin.initialized";
+  file_exists_ = std::filesystem::exists(file_path_);
+  initialized_ = std::filesystem::exists(initialized_path_);
+}
+
+bool ProfilePrefsStore::SameValues(const Values& first, const Values& second) const
+{
+  std::vector<std::uint8_t> a, b;
+  struct Wipe { std::vector<std::uint8_t>& a; std::vector<std::uint8_t>& b;
+    ~Wipe() { detail::WipePrefsBytes(a); detail::WipePrefsBytes(b); } } wipe{a,b};
+  Serialize(first, profile_id_, a); Serialize(second, profile_id_, b);
+  return a == b;
+}
+
+PreferenceRecoveryStatus ProfilePrefsStore::InspectRecovery(const std::filesystem::path& root,
+                                                            std::string_view id, ProfileRepairLease& lease)
+{
+  ProfilePrefsStore store(root, id, nullptr, &lease);
+  PreferenceRecoveryStatus result;
+  std::optional<Values> primary, backup_values;
+  auto inspect = [&](const std::filesystem::path& path, bool& present, bool& valid,
+                     std::string& problem, std::optional<Values>& values) {
+    try {
+      ValidateArtifact(path);
+      present = std::filesystem::exists(path);
+      if (present) { values = store.LoadStore(path); valid = true; }
+    } catch (const std::exception& error) { problem = error.what(); }
+  };
+  auto backup = store.file_path_; backup += ".bak";
+  inspect(store.file_path_, result.primaryPresent, result.primaryValid, result.primaryProblem, primary);
+  inspect(backup, result.backupPresent, result.backupValid, result.backupProblem, backup_values);
+  result.backupMatchesPrimary = primary && backup_values && store.SameValues(*primary, *backup_values);
+  return result;
+}
+
+std::filesystem::path ProfilePrefsStore::RestoreBackup(const std::filesystem::path& root,
+                                                       std::string_view id, ProfileRepairLease& lease)
+{
+  ProfilePrefsStore store(root, id, nullptr, &lease);
+  ValidateArtifact(store.initialized_path_);
+  ValidateArtifact(store.file_path_);
+  auto backup = store.file_path_; backup += ".bak";
+  const auto values = store.LoadStore(backup); // Authenticate and decode before any mutation.
+  if (store.file_exists_) {
+    std::optional<Values> primary;
+    try { primary = store.LoadStore(store.file_path_); } catch (const std::exception&) {}
+    if (primary && store.SameValues(*primary, values))
+      throw std::runtime_error("preference backup already matches the healthy primary");
+  }
+  static std::atomic_uint64_t sequence{0};
+  const auto directory = store.file_path_.parent_path() / ("player_prefs.recovery."
+    + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "."
+    + std::to_string(++sequence));
+  if (!std::filesystem::create_directory(directory))
+    throw std::runtime_error("could not reserve preference recovery evidence directory");
+  detail::RestorePrefsBackup(backup, store.file_path_, directory);
+  // A failed operation leaves its evidence directory intact for inspection.
+  store.LoadStore(store.file_path_);
+  store.file_exists_ = true;
+  store.MarkInitialized();
+  return directory;
+}
+
 void ProfilePrefsStore::RequireLease() const
 {
-  if (!lease_->Owns() || lease_->Id() != id_ || lease_->Directory() != file_path_.parent_path())
+  const bool matches = lease_ ? lease_->Owns() && lease_->Id() == id_
+      && lease_->Directory() == file_path_.parent_path()
+    : repair_lease_ && repair_lease_->Owns() && repair_lease_->Id() == id_
+      && repair_lease_->Directory() == file_path_.parent_path();
+  if (!matches)
     throw std::runtime_error("preference store no longer owns its profile lease");
 }
 
@@ -196,14 +285,15 @@ void ProfilePrefsStore::Serialize(const Values& values, std::u16string_view prof
   }
 }
 
-ProfilePrefsStore::Values ProfilePrefsStore::Deserialize(const std::uint8_t* data, std::size_t size) const
+ProfilePrefsStore::Values ProfilePrefsStore::Deserialize(const std::uint8_t* data, std::size_t size,
+                                                       std::u16string_view profile_id)
 {
   Reader input(data, size);
   for (const auto expected : magic)
     if (input.Byte() != expected)
       InvalidStore();
   const auto version = input.U32();
-  if ((version != 1 && version != schema_version) || input.String() != profile_id_)
+  if ((version != 1 && version != schema_version) || input.String() != profile_id)
     InvalidStore();
   const auto count = input.U32();
   if (count > max_plain_bytes / 7)
@@ -242,7 +332,7 @@ ProfilePrefsStore::Values ProfilePrefsStore::LoadStore(const std::filesystem::pa
   ValidateArtifact(path);
   auto plain = detail::ReadProtectedPrefs(path, id_);
   struct Wipe { std::vector<std::uint8_t>& data; ~Wipe() { detail::WipePrefsBytes(data); } } wipe{plain};
-  return Deserialize(plain.data(), plain.size());
+  return Deserialize(plain.data(), plain.size(), profile_id_);
 }
 
 void ProfilePrefsStore::Persist(const Values& values)
@@ -437,20 +527,10 @@ void ProfilePrefsStore::FinishNewProfile()
 void ProfilePrefsStore::CreateImported(const std::filesystem::path& staging, std::string_view id,
                                        const std::vector<NativePreference>& preferences)
 {
-  if (!ValidId(id) || staging.filename() != ".import-" + std::string(id)
-      || staging.parent_path().filename() != "profiles")
-    throw std::runtime_error("import requires a fresh catalog staging directory");
+  ValidateImportDirectory(staging, id);
   ValidateArtifact(staging / "player_prefs.bin");
   if (std::filesystem::exists(staging / "player_prefs.bin") || preferences.empty())
     throw std::runtime_error("import staging is occupied or source preferences are empty");
-  const auto status = std::filesystem::symlink_status(staging);
-  if (!std::filesystem::is_directory(status) || std::filesystem::is_symlink(status))
-    throw std::runtime_error("import staging must be an ordinary directory");
-#if _WIN32
-  const auto attributes = GetFileAttributesW(staging.c_str());
-  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
-    throw std::runtime_error("import staging must not be redirected");
-#endif
   Values values;
   std::size_t total = 0;
   for (const auto& preference : preferences) {
@@ -464,6 +544,20 @@ void ProfilePrefsStore::CreateImported(const std::filesystem::path& staging, std
   Serialize(values, std::u16string(id.begin(), id.end()), plain);
   detail::WriteProtectedPrefs(staging / "player_prefs.bin", id, plain, false);
   detail::InitializePrefsMarker(staging / "player_prefs.bin.initialized");
+}
+
+void ProfilePrefsStore::ValidateImported(const std::filesystem::path& staging, std::string_view id)
+{
+  ValidateImportDirectory(staging, id);
+  const auto file=staging/"player_prefs.bin";
+  const auto marker=staging/"player_prefs.bin.initialized";
+  ValidateArtifact(file);
+  ValidateArtifact(marker);
+  if (!std::filesystem::is_regular_file(marker))
+    throw std::runtime_error("import preference initialization did not finish");
+  auto plain=detail::ReadProtectedPrefs(file,id);
+  struct Wipe { std::vector<std::uint8_t>& data; ~Wipe(){detail::WipePrefsBytes(data);} } wipe{plain};
+  (void)Deserialize(plain.data(),plain.size(),std::u16string(id.begin(),id.end()));
 }
 
 } // namespace stfc::profiles

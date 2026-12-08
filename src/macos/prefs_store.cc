@@ -179,6 +179,26 @@ void RecoverPrefsBackup(const std::filesystem::path& backup, const std::filesyst
   SyncDirectory(target.parent_path());
   ErasePrefsFile(backup);
 }
+void RestorePrefsBackup(const std::filesystem::path& backup, const std::filesystem::path& target,
+                        const std::filesystem::path& preserved_directory)
+{
+  const auto encrypted = Read(backup);
+  const auto retained = preserved_directory / "backup.bin";
+  const auto staged = preserved_directory / "restore.bin";
+  WriteNew(retained, encrypted);
+  WriteNew(staged, encrypted);
+  SyncDirectory(preserved_directory);
+  if (std::filesystem::exists(target)) {
+    const auto primary = preserved_directory / "primary.bin";
+    if (link(target.c_str(), primary.c_str()) != 0)
+      Failure("could not preserve current preferences before restoration");
+    SyncDirectory(preserved_directory);
+  }
+  if (rename(staged.c_str(), target.c_str()) != 0)
+    Failure("could not restore preferences; recovery evidence was preserved");
+  SyncDirectory(target.parent_path());
+  SyncDirectory(preserved_directory);
+}
 void ErasePrefsFile(const std::filesystem::path& file)
 {
   if (unlink(file.c_str()) != 0 && errno != ENOENT) Failure("could not remove preference recovery data");

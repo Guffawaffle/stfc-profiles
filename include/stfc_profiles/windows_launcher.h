@@ -21,6 +21,9 @@ struct WindowsLauncherAppearance {
   int icon_resource = 0;
   std::wstring app_user_model_id;
 };
+// Recovery stays in the shared owner and remains reachable without successful
+// catalog enumeration or a launch-ready game installation.
+void ShowWindowsProfileRecovery(const std::filesystem::path& game_directory, HWND owner = nullptr);
 void ShowWindowsLauncher(const std::filesystem::path& game_directory,
                          std::function<std::unique_ptr<LauncherAdmission>()> admit_launch,
                          const WindowsLauncherAppearance& appearance = {},

@@ -1,6 +1,7 @@
 // Native presentation only. Catalog, launch dispatch and status belong to the shared core.
 #include "stfc_profiles/windows_launcher.h"
 #include "stfc_profiles/catalog.h"
+#include "stfc_profiles/maintenance.h"
 #include "theme.h"
 #include "layout.h"
 #include "panel.h"
@@ -36,7 +37,8 @@ enum Control {
   status_label,
   installation,
   profiles_tab,
-  mod_tab
+  mod_tab,
+  repair
 };
 using windows_ui::Font;
 std::wstring Wide(std::string_view value) {
@@ -112,6 +114,7 @@ void Layout(HWND window, Window& state) {
   SetDlgItemTextW(window, status_label, layout.dense ? L"STATUS" : L"SESSION DETAILS");
   place(progress, layout.progress);
   place(refresh, layout.refresh, Font::Strong);
+  place(repair, {layout.refresh.x + layout.refresh.width + 12, layout.refresh.y, 96, layout.refresh.height}, Font::Strong);
   place(play, layout.primary, Font::Strong);
   place(installation, layout.installation, Font::Small);
   if (state.maintenance) {
@@ -138,7 +141,7 @@ void Text(HWND window, const std::wstring& text) {
 void Enable(HWND window, bool enabled) {
   const auto* state = reinterpret_cast<Window*>(GetWindowLongPtrW(window, GWLP_USERDATA));
   enabled &= !state || ProfileInput(*state);
-  for (const int id : {profiles, name, play, create, rename, refresh})
+  for (const int id : {profiles, name, play, create, rename, refresh, repair})
     EnableWindow(GetDlgItem(window, id), enabled);
 }
 void Select(HWND window, Window& state, bool edit_name = true, bool replace_status = true) {
@@ -344,6 +347,8 @@ void SyncPages(HWND window, Window& state) {
     ShowWindow(GetDlgItem(window, id), state.mod_selected ? SW_HIDE : SW_SHOW);
     if (state.mod_selected && id <= refresh) EnableWindow(GetDlgItem(window, id), FALSE);
   }
+  ShowWindow(GetDlgItem(window, repair), state.mod_selected ? SW_HIDE : SW_SHOW);
+  EnableWindow(GetDlgItem(window, repair), !locked && !state.mod_selected);
   if (state.panel) {
     state.panel->ExternalBusy(state.busy);
     ShowWindow(state.panel->Window(), state.mod_selected ? SW_SHOW : SW_HIDE);
@@ -522,6 +527,11 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         Begin(window, *state, {{"operation", "launcher-state"}});
         return 0;
       }
+      if (id == repair) {
+        ShowWindowsProfileRecovery(state->game, window);
+        Begin(window, *state, {{"operation", "launcher-state"}});
+        return 0;
+      }
       std::array<wchar_t, 256> input{};
       GetDlgItemTextW(window, name, input.data(), static_cast<int>(input.size()));
       if (id == create)
@@ -569,6 +579,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
   return DefWindowProcW(window, message, wparam, lparam);
 }
 } // namespace
+#include "recovery_view.inc"
 void ShowWindowsLauncher(const std::filesystem::path& game_directory,
                          std::function<std::unique_ptr<LauncherAdmission>()> admit_launch,
                          const WindowsLauncherAppearance& appearance,
@@ -639,6 +650,7 @@ void ShowWindowsLauncher(const std::filesystem::path& game_directory,
     SendMessageW(rail, PBM_SETBARCOLOR, 0, state.theme.accent);
     SendMessageW(rail, PBM_SETBKCOLOR, 0, state.theme.field);
     control(L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP);
+    control(L"BUTTON", L"Repair", repair, BS_OWNERDRAW | WS_TABSTOP);
     control(L"BUTTON", L"Play", play, BS_OWNERDRAW | WS_TABSTOP);
     state.theme.Muted(
         control(L"EDIT", game_directory.c_str(), installation, ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, Font::Small));

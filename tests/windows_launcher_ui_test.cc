@@ -15,6 +15,7 @@
 #include <iostream>
 #include <initializer_list>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -33,6 +34,13 @@ std::atomic_int ordinary_activity = 0;
 std::atomic_bool externally_running = true;
 std::atomic_bool inspecting = false, allow_inspection = false, launched = false;
 std::atomic_bool pause_refresh = false, refresh_waiting = false, allow_refresh = false;
+std::atomic_int recovery_inspections = 0, recovery_attempts = 0,
+                recovery_applied = 0;
+std::atomic_bool recovery_diagnostic_only = false, hold_recovery = false,
+                 recovery_waiting = false, allow_recovery = false,
+                 stale_recovery = false;
+std::mutex recovery_request_mutex;
+Json recovery_request;
 std::string expected_game = "C:/fixture/game";
 void Require(bool value, const char* message) {
   if (!value)
@@ -603,6 +611,53 @@ std::string ExecuteCatalogRequest(std::string_view request) {
   Require(parsed.at("apiVersion") == 2, "picker changed catalog protocol");
   const auto operation = parsed.at("operation").get<std::string>();
   ++requests;
+  if (operation == "inspect-recovery") {
+    ++recovery_inspections;
+    if (hold_recovery) {
+      recovery_waiting = true;
+      Wait([] { return allow_recovery.load(); },
+           "held recovery inspection was not released");
+    }
+    Json entry{
+        {"scope", "profiles"},
+        {"entry", stopped_id},
+        {"name", "Retained fixture profile"},
+        {"problem",
+         "Fixture interrupted metadata: all original bytes are retained."},
+        {"actions", Json::array()},
+        {"candidates", Json::array()}};
+    if (!recovery_diagnostic_only) {
+      entry["revision"] = "fixture-recovery-revision";
+      entry["actions"].push_back("keep-current");
+    }
+    return Json{{"ok", true},
+                {"entries", Json::array({entry})},
+                {"retained", Json::array()}}
+        .dump();
+  }
+  if (operation == "repair-catalog") {
+    Require(parsed.at("scope") == "profiles" &&
+                parsed.at("entry") == stopped_id &&
+                parsed.at("expectedRevision") == "fixture-recovery-revision" &&
+                parsed.at("action") == "keep-current" &&
+                parsed.at("confirmed") == true,
+            "recovery view lost its exact inspected selection or explicit "
+            "confirmation");
+    {
+      std::lock_guard lock(recovery_request_mutex);
+      recovery_request = parsed;
+    }
+    ++recovery_attempts;
+    if (stale_recovery)
+      return Json{
+          {"ok", false},
+          {"error",
+           {{"message",
+             "Fixture selection changed; inspect again before repair."}}}}
+          .dump();
+    ++recovery_applied;
+    return Json{{"ok", true}, {"changed", true}}.dump();
+  }
   if (operation == "launcher-launch") {
     Require(parsed.at("id") == stopped_id && parsed.at("gameDirectory") == expected_game,
             "picker did not retain the explicit selected profile and installation");
@@ -967,14 +1022,244 @@ void PanelCase(std::string_view mode) {
   }
   std::cout << "Native maintenance case passed: " << mode << '\n';
 }
+HWND RecoveryDialog(const wchar_t *title) {
+  HWND dialog = nullptr;
+  Wait(
+      [&] {
+        dialog = NamedFixtureWindow(L"#32770", title);
+        return dialog != nullptr;
+      },
+      "native profile recovery dialog did not open");
+  return dialog;
+}
+void ChooseRecovery(HWND dialog, int row = 0) {
+  const auto choices = GetDlgItem(dialog, 1101);
+  Require(choices && SendMessageW(choices, CB_SETCURSEL, row, 0) != CB_ERR,
+          "native recovery choice was not selectable");
+  SendMessageW(dialog, WM_COMMAND, MAKEWPARAM(1101, CBN_SELCHANGE),
+               reinterpret_cast<LPARAM>(choices));
+  PostMessageW(dialog, WM_COMMAND, IDOK, 0);
+}
+bool RecoveryTextContains(HWND dialog, std::wstring_view text) {
+  struct Search {
+    std::wstring_view text;
+    bool found = false;
+  } search{text};
+  EnumChildWindows(
+      dialog,
+      [](HWND child, LPARAM value) -> BOOL {
+        auto &search = *reinterpret_cast<Search *>(value);
+        if (Text(child).find(search.text) != std::wstring::npos) {
+          search.found = true;
+          return FALSE;
+        }
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&search));
+  return search.found;
+}
+void CloseRecoveryDialogs() {
+  // Only this fixture's windows. A held progress action must finish before its
+  // dialog closes, so release the fake sink before unwinding the modal chain.
+  allow_recovery = true;
+  for (int attempt = 0; attempt != 100; ++attempt) {
+    bool any = false;
+    EnumWindows(
+        [](HWND window, LPARAM value) -> BOOL {
+          DWORD process = 0;
+          GetWindowThreadProcessId(window, &process);
+          wchar_t kind[32]{};
+          GetClassNameW(window, kind, 32);
+          if (process != GetCurrentProcessId() ||
+              std::wstring_view(kind) != L"#32770")
+            return TRUE;
+          *reinterpret_cast<bool *>(value) = true;
+          if (GetDlgItem(window, IDNO))
+            PostMessageW(window, WM_COMMAND, IDNO, 0);
+          else if (GetDlgItem(window, IDCANCEL))
+            PostMessageW(window, WM_COMMAND, IDCANCEL, 0);
+          else if (GetDlgItem(window, IDOK))
+            PostMessageW(window, WM_COMMAND, IDOK, 0);
+          else
+            PostMessageW(window, WM_CLOSE, 0, 0);
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&any));
+    if (!any)
+      return;
+    std::this_thread::sleep_for(20ms);
+  }
+}
+void RecoveryCase(std::string_view mode) {
+  ui_thread = GetCurrentThreadId();
+  allow_inspection = true;
+  recovery_diagnostic_only = mode == "diagnostic";
+  hold_recovery = mode == "slow";
+  stale_recovery = mode == "stale";
+  auto controller = std::async(std::launch::async, [mode] {
+    HWND window = nullptr;
+    try {
+      Wait(
+          [&] {
+            window = FixtureWindow();
+            return window && IsWindowEnabled(GetDlgItem(window, 106)) &&
+                   GetDlgItem(window, 115);
+          },
+          "picker Repair entry did not become available");
+      const auto geometry = Bounds(window);
+      const auto repair = GetDlgItem(window, 115);
+      Require(IsWindowVisible(repair) && IsWindowEnabled(repair) &&
+                  Text(repair) == L"Repair",
+              "native Repair entry is missing or inaccessible");
+      FitsCurrentWorkArea(window, {103, 106, 112, 115});
+      PostMessageW(window, WM_COMMAND, MAKEWPARAM(115, BN_CLICKED),
+                   reinterpret_cast<LPARAM>(repair));
+      auto menu = RecoveryDialog(L"Repair Profiles");
+      Require(
+          GetDlgItem(menu, 1101) && GetDlgItem(menu, 1102) &&
+              GetDlgItem(menu, IDCANCEL),
+          "recovery did not use standard User32 choices and a Close action");
+      Require(recovery_inspections == 0 && recovery_attempts == 0 &&
+                  recovery_applied == 0,
+              "opening the recovery menu changed catalog data");
+      if (mode != "cancel") {
+        ChooseRecovery(menu);
+        if (mode == "slow") {
+          Wait([] { return recovery_waiting.load(); },
+               "recovery inspection did not reach the held fake sink");
+          const auto progress = RecoveryDialog(L"STFC Profiles repair");
+          Require(RecoveryTextContains(progress, L"Working"),
+                  "slow inspection has no visible progress state");
+          Flushed(progress);
+          PostMessageW(progress, WM_CLOSE, 0, 0);
+          Flushed(progress);
+          Require(IsWindow(progress) && recovery_attempts == 0 &&
+                      launches == 0 && admissions == 0,
+                  "closing slow inspection destroyed owned work or launched a "
+                  "game");
+          allow_recovery = true;
+        }
+        const auto entries = RecoveryDialog(L"Inspect profile data");
+        Require(
+            SendDlgItemMessageW(entries, 1101, CB_GETCOUNT, 0, 0) == 1 &&
+                Row(GetDlgItem(entries, 1101), 0)
+                        .find(L"Retained fixture profile") !=
+                    std::wstring::npos &&
+                Text(GetDlgItem(entries, 1102))
+                        .find(L"Fixture interrupted metadata") !=
+                    std::wstring::npos,
+            "diagnostic-only catalog data was hidden from recovery inspection");
+        const auto detail_style =
+            GetWindowLongPtrW(GetDlgItem(entries, 1102), GWL_STYLE);
+        Require((detail_style & ES_READONLY) && (detail_style & ES_MULTILINE) &&
+                    (detail_style & WS_VSCROLL),
+                "recovery diagnostics cannot be read without editing the data");
+        if (mode == "slow") {
+          PostMessageW(entries, WM_COMMAND, IDCANCEL, 0);
+        } else {
+          ChooseRecovery(entries);
+          if (mode == "diagnostic") {
+            HWND error = nullptr;
+            Wait(
+                [&] {
+                  error =
+                      NamedFixtureWindow(L"#32770", L"STFC Profiles repair");
+                  return error && GetDlgItem(error, IDOK) &&
+                         RecoveryTextContains(error,
+                                              L"Fixture interrupted metadata");
+                },
+                "unrepairable diagnostic entry did not explain its refusal");
+            Require(recovery_attempts == 0 && recovery_applied == 0,
+                    "diagnostic-only entry reached a mutation boundary");
+            PostMessageW(error, WM_COMMAND, IDOK, 0);
+          } else {
+            const auto actions = RecoveryDialog(L"Choose a recovery action");
+            Require(Row(GetDlgItem(actions, 1101), 0) ==
+                        L"Keep current metadata",
+                    "validated keep-current action was not available");
+            ChooseRecovery(actions);
+            const auto confirm =
+                RecoveryDialog(L"Confirm STFC Profiles repair");
+            Require(GetDlgItem(confirm, IDYES) && GetDlgItem(confirm, IDNO) &&
+                        LOWORD(SendMessageW(confirm, DM_GETDEFID, 0, 0)) ==
+                            IDNO,
+                    "profile repair lacks an explicit Yes/No review with safe "
+                    "default");
+            Require(recovery_attempts == 0,
+                    "profile repair mutated before confirmation");
+            PostMessageW(confirm, WM_COMMAND, mode == "keep-no" ? IDNO : IDYES,
+                         0);
+            if (mode == "stale") {
+              HWND error = nullptr;
+              Wait(
+                  [&] {
+                    error =
+                        NamedFixtureWindow(L"#32770", L"STFC Profiles repair");
+                    return error && GetDlgItem(error, IDOK) &&
+                           RecoveryTextContains(error,
+                                                L"Fixture selection changed");
+                  },
+                  "stale recovery revision was not presented as a visible "
+                  "refusal");
+              Require(
+                  recovery_attempts == 1 && recovery_applied == 0,
+                  "stale recovery selection was treated as an applied repair");
+              PostMessageW(error, WM_COMMAND, IDOK, 0);
+            }
+          }
+        }
+        menu = RecoveryDialog(L"Repair Profiles");
+      }
+      PostMessageW(menu, WM_COMMAND, IDCANCEL, 0);
+      Wait(
+          [&] {
+            return !NamedFixtureWindow(L"#32770", L"Repair Profiles") &&
+                   IsWindowEnabled(window) &&
+                   IsWindowEnabled(GetDlgItem(window, 106));
+          },
+          "closing recovery did not return to the picker");
+      const int expected_attempts =
+          mode == "keep-yes" || mode == "stale" ? 1 : 0;
+      Require(recovery_attempts == expected_attempts &&
+                  recovery_applied == (mode == "keep-yes" ? 1 : 0) &&
+                  launches == 0 && admissions == 0,
+              "recovery cancellation or inspection caused an unconfirmed "
+              "mutation or game launch");
+      Unshifted(window, geometry);
+      PostMessageW(window, WM_CLOSE, 0, 0);
+    } catch (...) {
+      CloseRecoveryDialogs();
+      if (window)
+        PostMessageW(window, WM_CLOSE, 0, 0);
+      throw;
+    }
+  });
+  stfc::profiles::ShowWindowsLauncher(L"C:/fixture/game", [] {
+    ++admissions;
+    throw std::runtime_error(
+        "Recovery fixture unexpectedly entered game launch admission.");
+    return std::unique_ptr<stfc::profiles::LauncherAdmission>{};
+  });
+  controller.get();
+  std::cout << "Native User32 profile recovery case passed: " << mode << '\n';
+}
 void RunPanelCases() {
   wchar_t executable[32768]{};
-  Require(GetModuleFileNameW(nullptr, executable, 32768) != 0, "fixture executable unavailable");
-  for (const auto* mode : {L"controls", L"busy", L"offline", L"standalone"}) {
-    std::wstring command = L"\"" + std::wstring(executable) + L"\" --panel-" + mode;
+  Require(GetModuleFileNameW(nullptr, executable, 32768) != 0,
+          "fixture executable unavailable");
+  for (const auto *mode :
+       {L"controls", L"busy", L"offline", L"standalone", L"recovery-cancel",
+        L"recovery-diagnostic", L"recovery-slow", L"recovery-keep-no",
+        L"recovery-keep-yes", L"recovery-stale"}) {
+    const auto prefix = std::wstring_view(mode).starts_with(L"recovery-")
+                            ? L" --"
+                            : L" --panel-";
+    std::wstring command =
+        L"\"" + std::wstring(executable) + L"\"" + prefix + mode;
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION process{};
-    Require(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process),
+    Require(CreateProcessW(executable, command.data(), nullptr, nullptr, FALSE,
+                           0, nullptr, nullptr, &startup, &process),
             "could not launch disposable maintenance fixture");
     CloseHandle(process.hThread);
     const auto waited = WaitForSingleObject(process.hProcess, 60000);
@@ -982,7 +1267,8 @@ void RunPanelCases() {
       TerminateProcess(process.hProcess, 90);
       WaitForSingleObject(process.hProcess, 2000);
       CloseHandle(process.hProcess);
-      throw std::runtime_error("disposable maintenance fixture exceeded its bounded timeout");
+      throw std::runtime_error(
+          "disposable maintenance fixture exceeded its bounded timeout");
     }
     DWORD code = 1;
     GetExitCodeProcess(process.hProcess, &code);
@@ -993,6 +1279,10 @@ void RunPanelCases() {
 } // namespace
 
 int main(int argc, char** argv) try {
+  if (argc == 2 && std::string_view(argv[1]).starts_with("--recovery-")) {
+    RecoveryCase(std::string_view(argv[1]).substr(11));
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]).starts_with("--panel-")) {
     PanelCase(std::string_view(argv[1]).substr(8));
     return 0;

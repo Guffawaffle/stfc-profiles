@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <nlohmann/json.hpp>
 #include <stfc_profiles/catalog.h>
 #include <stfc_profiles/maintenance.h>
@@ -35,6 +36,30 @@ template <class F> void Throws(F action, const char* message) {
     return;
   }
   throw std::runtime_error(message);
+}
+int RecoveryOwner(int argc, char** argv) {
+  Check(argc==6,"Invalid disposable recovery-owner arguments");
+  const auto root=fs::u8path(argv[2]),game=fs::u8path(argv[3]);
+  const auto event_path=fs::u8path(argv[4]);
+  const std::string stage=argv[5];
+  const auto pause=[&] {
+    auto event=OpenEventW(EVENT_MODIFY_STATE,FALSE,event_path.c_str());
+    Check(event && SetEvent(event),"Disposable owner could not report its interruption point");
+    CloseHandle(event);
+    Sleep(INFINITE); // Parent kills this disposable owner after observing the event.
+  };
+  MaintenanceCoordinator owner(root,game); owner.Reserve();
+  owner.Close([&](const auto& plan) {
+    if (stage=="partial-stop" && std::ranges::any_of(plan.sessions,[](const auto& row){return row.phase=="closing";})) pause();
+  },nullptr,std::chrono::seconds(10));
+  if (stage=="closed") pause();
+  owner.Restart([&](const auto& plan) {
+    if (stage=="partial-reopen" && std::ranges::any_of(plan.sessions,[](const auto& row){return row.phase=="started";})) pause();
+    if (stage=="suspended" && std::ranges::any_of(plan.sessions,[](const auto& row){
+      return row.phase=="restarting" && row.restarted_process_id;
+    })) pause();
+  });
+  throw std::runtime_error("Disposable recovery owner missed interruption point");
 }
 LRESULT CALLBACK FixtureWindow(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (m == WM_CLOSE && GetEnvironmentVariableW(L"STFC_MAINTENANCE_FIXTURE_IGNORE_CLOSE", nullptr, 0))
@@ -141,7 +166,89 @@ struct Fixture {
     }
     throw std::runtime_error("Fixture sessions did not become observable");
   }
+  void TrackSessions() {
+    for (const auto& row:ObserveInstallationSessions(catalog,game)) {
+      if (std::ranges::any_of(children,[&](HANDLE child){return GetProcessId(child)==row.process_id;})) continue;
+      const auto child=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_TERMINATE|SYNCHRONIZE,FALSE,row.process_id);
+      Check(child!=nullptr,"Could not retain disposable replacement"); children.push_back(child);
+    }
+  }
+  void InterruptOwner(const wchar_t* stage) {
+    const auto event_name=L"Local\\STFCRecoveryFixture-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+    const auto event=CreateEventW(nullptr,TRUE,FALSE,event_name.c_str());
+    Check(event!=nullptr && GetLastError()!=ERROR_ALREADY_EXISTS,"Could not reserve interruption event");
+    auto command=L"\""+Self().native()+L"\" --recovery-owner \""+catalog.native()+L"\" \""+game.native()
+      +L"\" \""+event_name+L"\" "+stage;
+    STARTUPINFOW startup{sizeof(startup)}; PROCESS_INFORMATION child{};
+    if (!CreateProcessW(Self().c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,root.c_str(),&startup,&child)) {
+      CloseHandle(event); throw std::runtime_error("Could not start disposable recovery owner");
+    }
+    children.push_back(child.hProcess); CloseHandle(child.hThread);
+    HANDLE wait[]{event,child.hProcess};
+    const auto result=WaitForMultipleObjects(2,wait,FALSE,15000); CloseHandle(event);
+    Check(result==WAIT_OBJECT_0,"Disposable recovery owner failed before interruption point");
+    Check(TerminateProcess(child.hProcess,197) && WaitForSingleObject(child.hProcess,5000)==WAIT_OBJECT_0,
+          "Could not interrupt disposable recovery owner");
+    TrackSessions();
+  }
 };
+void InterruptedReopenRecovery() {
+  for (const auto* stage:{L"closed",L"partial-stop",L"partial-reopen",L"suspended"}) {
+    Fixture f; f.Start(L" -ccm synthetic-one.toml"); f.Start(L" -ccm synthetic-two.toml"); f.Wait(2);
+    f.InterruptOwner(stage);
+    const bool partial=std::wstring_view(stage)==L"partial-stop" || std::wstring_view(stage)==L"partial-reopen";
+    f.Wait(partial ? 1 : 0);
+    MaintenanceCoordinator recovery(f.catalog,f.game);
+    const auto intents=recovery.InterruptedReopenIntents();
+    Check(intents.size()==1 && intents[0].problem.empty() && intents[0].session_count==2,
+          "Interrupted owner lost its exact durable group");
+    recovery.ReviewInterruptedReopen(intents[0].id);
+    Check(recovery.Plan().sessions.size()==2,"Recovery added or omitted a captured session");
+    Check(std::ranges::count_if(recovery.Plan().sessions,[](const auto& row){return row.phase=="ready";})==(partial ? 1 : 0),
+          "Recovery did not preserve existing live members");
+    Throws([&]{recovery.Reserve();},"Old intent could reserve shutdown authority");
+    Throws([&]{recovery.Close();},"Old intent could close games without new confirmation");
+    recovery.ReserveReopenRecovery();
+    Throws([&]{recovery.Close();},"Reopen-only confirmation granted shutdown authority");
+    Throws([&]{recovery.WithStoppedInstallation([](const auto&){});},"Reopen-only confirmation granted install authority");
+    recovery.Restart([&](const auto&){f.TrackSessions();}); f.Wait(2); f.TrackSessions();
+    recovery.Restart({},true); f.Wait(2);
+    Check(recovery.InterruptedReopenIntents().empty(),"Completed recovery remained actionable");
+    recovery.Release();
+  }
+  std::cout<<"Owner death after partial stop/reopen and suspended startup preserves group, skips live games and grants no shutdown authority passed\n";
+}
+void InterruptedReopenRejectsChangedState() {
+  Fixture f; f.Start(L" -ccm synthetic-private-route.toml"); f.Wait(1); f.InterruptOwner(L"closed"); f.Wait(0);
+  MaintenanceCoordinator recovery(f.catalog,f.game);
+  const auto id=recovery.InterruptedReopenIntents().at(0).id;
+  recovery.ReviewInterruptedReopen(id);
+  const auto live=f.Start(L" -ccm synthetic-private-route.toml"); f.Wait(1);
+  Throws([&]{recovery.ReserveReopenRecovery();},"Changed live group bypassed fresh confirmation");
+  recovery.ReviewInterruptedReopen(id);
+  Check(recovery.Plan().sessions[0].phase=="ready","Fresh review did not recognize manual relaunch");
+  fs::path saved;
+  for (const auto& file:fs::directory_iterator(f.catalog/".locks"))
+    if (file.path().filename().string().ends_with(id+".bin")) saved=file.path();
+  Check(!saved.empty(),"Could not find disposable retained intent");
+  std::ifstream input(saved,std::ios::binary); const std::string encrypted{std::istreambuf_iterator<char>(input),{}};
+  input.close();
+  Check(encrypted.find("synthetic-private-route")==encrypted.npos,"Retained argument route was not protected");
+  std::ofstream(saved,std::ios::binary|std::ios::trunc)<<"interrupted ciphertext";
+  const auto corrupt=recovery.InterruptedReopenIntents();
+  Check(corrupt.size()==1 && !corrupt[0].problem.empty(),"Damaged intent was silently omitted");
+  Throws([&]{recovery.ReviewInterruptedReopen(id);},"Damaged intent was admitted");
+  Check(WaitForSingleObject(f.children.back(),0)==WAIT_TIMEOUT && GetProcessId(f.children.back())==live,
+        "Rejected recovery touched a live game");
+  recovery.DiscardInterruptedReopen(id);
+  Check(recovery.InterruptedReopenIntents().empty() && !fs::exists(saved),"Explicit dismissal did not remove actionable intent");
+  bool preserved=false;
+  for (const auto& file:fs::directory_iterator(f.catalog/".locks"))
+    if (file.path().filename().string().starts_with("reopen-dismissed-") && file.path().filename().string().ends_with(id+".bin"))
+      preserved=true;
+  Check(preserved,"Dismissal discarded damaged intent evidence");
+  std::cout<<"Changed-session confirmation, protected transport, corrupt-intent rejection and preserve-first dismissal passed\n";
+}
 void ThirteenSessions() {
   Fixture f;
   f.Start(L" -ccm alt.toml -logFile custom.log", true);
@@ -259,8 +366,11 @@ void OrdinaryActivityObservation() {
   const auto id = f.Profile(77);
   const auto named = f.Start(L" -stfc-profile " + std::wstring(id.begin(), id.end()));
   wait("stopped", id);
+  Check(ProfileRequestedByLiveProcess(id),"Global repair observation missed a live immutable profile request");
   stop(named);
   wait("stopped");
+  Check(!ProfileRequestedByLiveProcess(id),"Global repair observation retained an exited request");
+  Throws([&]{(void)ProfileRequestedByLiveProcess("invalid");},"Global repair observation accepted invalid ID");
   for (const auto& arguments : {std::wstring{L" --fixture raw -stfc-profile invalid"},
                                 std::wstring{L" --tracking_payload \"-stfc-profile\" --xsolla-locale en-US"},
                                 L" --fixture raw -stfc-profile " + std::wstring(id.begin(), id.end())}) {
@@ -463,6 +573,7 @@ void PlanCapacity() {
 } // namespace
 int main(int argc, char** argv) {
   try {
+    if (argc>1 && std::string_view(argv[1])=="--recovery-owner") return RecoveryOwner(argc,argv);
     if (Self().filename() == L"prime.exe")
       return FixtureMain(argc, argv);
     PlanCapacity();
@@ -472,6 +583,8 @@ int main(int argc, char** argv) {
     OfficialLauncherRestart();
     InvalidRoute();
     CancelAndCloseTimeout();
+    InterruptedReopenRecovery();
+    InterruptedReopenRejectsChangedState();
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

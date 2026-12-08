@@ -146,6 +146,25 @@ void PreJournalRecovery(){
   Fixture f;fs::create_directory(f.transaction);const auto status=f.Call("installation-status");
   Check(status.value("ok",false)&&status.at("installation").at("requiresRecovery")==true,"Empty pre-journal interruption was hidden");
   const auto result=f.Call("recover-game-update");Check(result.value("ok",false),"Empty orphan could not be recovered");f.Original();Check(!fs::exists(f.transaction),"Recovered empty orphan still blocks installation");
+  for(const auto* bytes:{"", "{truncated journal", "{\"phase\":\"downloading\"}"}){
+    Fixture interrupted;fs::create_directory(interrupted.transaction);Durable(interrupted.transaction/"journal.json.writing",bytes);
+    const auto repaired=interrupted.Call("recover-game-update");Check(repaired.value("ok",false),repaired.dump().c_str());
+    interrupted.Original();Check(!fs::exists(interrupted.transaction),"First-write orphan still blocks launch");
+    bool retained=false;for(const auto& item:fs::directory_iterator(interrupted.root))if(item.path().filename().wstring().find(L"-history-")!=std::wstring::npos){
+      retained=true;Check(Read(item.path()/"journal.json.writing",32u<<20)==bytes,"First-write evidence was changed");
+    }Check(retained,"First-write evidence was not retained");
+  }
+  {Fixture unknown;fs::create_directory(unknown.transaction);Durable(unknown.transaction/"unknown.bin","evidence");
+    Check(!unknown.Call("recover-game-update").value("ok",false),"Unknown journal-less state was admitted");unknown.Original();}
+  {Fixture changed;fs::create_directories(changed.transaction/"backup");Durable(changed.transaction/"journal.json.writing","partial");
+    Check(!changed.Call("recover-game-update").value("ok",false),"Possible image mutation was cleared without a journal");changed.Original();}
+  for(const auto* stop:{"directory","journal","published"}){
+    Fixture initial;const auto journal=Json{{"phase","downloading"},{"files",Json::array()}};
+    Throws([&]{InitializeTransaction(initial.transaction,journal,[&](std::string_view point){if(point==stop)throw std::runtime_error("initializer killed");});},"Initializer interruption missed");
+    if(std::string_view(stop)=="published")Check(fs::exists(initial.transaction/"journal.json"),"Published transaction lacks durable journal");
+    else Check(!fs::exists(initial.transaction),"Incomplete initializer became active");
+    initial.Original();
+  }
 }
 void RegisteredRecovery(){
   Fixture f;

@@ -31,12 +31,18 @@ struct MaintenanceSession {
   bool reopen = true;
   std::uint32_t restarted_process_id = 0;
   std::uint64_t restarted_started = 0;
+  std::string working_directory_identity;
 };
 struct MaintenancePlan {
   std::filesystem::path game_directory;
   std::string physical_identity;
   std::vector<MaintenanceSession> sessions;
   std::string phase = "preview", message;
+  std::string recovery_id;
+};
+struct MaintenanceRecoveryIntent {
+  std::string id, phase, problem;
+  std::size_t session_count = 0;
 };
 using MaintenanceProgress = std::function<void(const MaintenancePlan&)>;
 
@@ -74,6 +80,13 @@ public:
   // Only a producer-authenticated continuation may join a still-live owner's
   // reservation. The original coordinator must outlive this continuation.
   void AdoptContinuation(std::string_view authorization);
+  // Retained intent is authenticated local data, never shutdown authority.
+  // Review observes live identities; confirmation reserves a fresh reopen-only
+  // operation. A changed preview requires another review, and live rows stay live.
+  std::vector<MaintenanceRecoveryIntent> InterruptedReopenIntents() const;
+  void ReviewInterruptedReopen(std::string_view recovery_id);
+  void ReserveReopenRecovery();
+  void DiscardInterruptedReopen(std::string_view recovery_id);
 
 private:
   struct Impl;
@@ -83,6 +96,10 @@ private:
 // Child-only authorization is supplied explicitly by the coordinator's launch
 // adapter. Ordinary startup remains ordinary and never claims profile readiness.
 std::string MaintenanceAuthorizationFromEnvironment();
+// Fresh global observation for stopped-profile repair, without trusting catalog
+// receipts or any profile's selected/preferred installation. Unknown live game
+// identity/arguments fail closed. This grants no process-control permission.
+bool ProfileRequestedByLiveProcess(std::string_view id);
 #if _WIN32
 // Read-only processes for the current Windows user in one explicit physical
 // installation. Profile IDs describe argv requests; callers must match live

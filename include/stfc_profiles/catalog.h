@@ -70,6 +70,11 @@ std::filesystem::path DefaultCatalogRoot();
 // launcher-state ensureDefault=true explicitly requests metadata-only Default
 // creation when absent. Admission failures remain issues beside healthy profiles;
 // archived views cannot request creation.
+// API 2 inspect-recovery enumerates damaged/staged and retained entries without
+// requiring healthy discovery. repair-catalog requires an explicit action,
+// expectedRevision and confirmed=true; original bytes are retained. The
+// inspect-preferences / restore-preferences pair uses stopped-profile exclusion
+// and an encrypted-file revision, never a session receipt or account projection.
 std::string ExecuteCatalogRequest(std::string_view request_utf8);
 
 } // namespace stfc::profiles
