@@ -171,6 +171,7 @@ void ExplicitBackupRepairPreservesEvidence()
   fs::copy_file(f.File(id),backup);
   std::ofstream(f.File(id),std::ios::binary|std::ios::trunc)<<"damaged encrypted primary";
   const auto bad=Bytes(f.File(id));
+  const auto repair_root=f.root/".";
   fs::path evidence;
   {
     SessionLease lease(f.root,id);
@@ -180,14 +181,18 @@ void ExplicitBackupRepairPreservesEvidence()
   }
   {
     ProfileRepairLease lease(f.root,id);
-    const auto status=ProfilePrefsStore::InspectRecovery(f.root,id,lease);
+    const auto status=ProfilePrefsStore::InspectRecovery(repair_root,id,lease);
     Check(status.primaryPresent && !status.primaryValid && !status.primaryProblem.empty()
           && status.backupPresent && status.backupValid && !status.backupMatchesPrimary,
           "backup inspection did not distinguish damaged primary from valid backup");
     Check(Bytes(f.File(id))==bad && Bytes(backup)==good,"inspection modified preferences");
     Throws([&]{ SessionLease normal(f.root,id); },"writer acquired profile during repair");
-    evidence=ProfilePrefsStore::RestoreBackup(f.root,id,lease);
-    Check(evidence.parent_path()==f.File(id).parent_path(),"repair evidence escaped profile");
+    evidence=ProfilePrefsStore::RestoreBackup(repair_root,id,lease);
+    // The lease canonicalizes the root (for example /tmp to /private/tmp).
+    Check(evidence.parent_path()==lease.Directory()
+          && fs::equivalent(evidence.parent_path(),f.File(id).parent_path())
+          && evidence.filename().string().starts_with("player_prefs.recovery."),
+          "repair evidence escaped the held physical profile directory");
     Check(Bytes(evidence/"primary.bin")==bad && Bytes(evidence/"backup.bin")==good,
           "repair failed to preserve both original encrypted files");
     Check(Bytes(f.File(id))==good && Bytes(backup)==good,"repair lost backup or changed its ciphertext");
