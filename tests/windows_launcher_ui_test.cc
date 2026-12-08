@@ -710,7 +710,8 @@ void MaintenancePanelWorkAreaMatrix() {
                     MulDiv(box.y, dpi, 96) + MulDiv(box.height, dpi, 96) <= MulDiv(size.height, dpi, 96),
                 "maintenance compact layout clips or inverts a permanent control");
       };
-      for (const auto box : {layout.installed, layout.notes, layout.status, layout.progress, layout.refresh,
+      for (const auto box : {layout.installed, layout.notes_heading, layout.notes, layout.status_heading, layout.status,
+                             layout.progress, layout.refresh,
                              layout.restore, layout.close, layout.install, layout.installation})
         visible(box);
       auto closed_choice = layout.choices;
@@ -723,7 +724,10 @@ void MaintenancePanelWorkAreaMatrix() {
                 layout.restore.x + layout.restore.width <= layout.close.x &&
                 layout.close.x + layout.close.width <= layout.install.x &&
                 layout.status.y + layout.status.height <= layout.progress.y &&
-                layout.notes.y + layout.notes.height <= layout.status.y &&
+                layout.notes_heading.y + layout.notes_heading.height <= layout.notes.y &&
+                layout.notes.y + layout.notes.height <= layout.status_heading.y &&
+                layout.status_heading.y + layout.status_heading.height <= layout.status.y &&
+                layout.notes.height >= 16 && layout.status.height >= 16 &&
                 layout.install.y + layout.install.height <= layout.installation.y,
             "maintenance fixed notes, actions or footer overlap");
   }
@@ -989,7 +993,10 @@ void PanelCase(std::string_view mode) {
                   "duplicate repair opening created a competing panel or reran a producer");
         }
         const auto geometry = Bounds(window);
-        FitsCurrentWorkArea(panel, {501, 502, 503, 504, 505, 506, 507, 508, 509});
+        FitsCurrentWorkArea(panel, {501, 502, 503, 504, 505, 506, 507, 508, 509, 512, 513});
+        Require(Text(GetDlgItem(panel, 512)) == L"Release notes & details" &&
+                    Text(GetDlgItem(panel, 513)) == L"Installation status",
+                "maintenance scroll areas have no permanent section labels");
         if (prereleases) {
           PrereleaseFilter(window, panel, producer, geometry);
           Require(admissions == 0 && launches == 0, "prerelease inspection launched a profile");

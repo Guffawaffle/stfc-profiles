@@ -23,7 +23,9 @@ enum Control {
   close,
   restore,
   progress,
-  prereleases
+  prereleases,
+  notes_heading,
+  status_heading
 };
 std::wstring PanelWide(std::string_view text) {
   if (text.empty())
@@ -201,6 +203,8 @@ struct MaintenancePanel::Impl {
     SendDlgItemMessageW(window, choices, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), theme.Px(layout.dense ? 22 : 30));
     SendDlgItemMessageW(window, choices, CB_SETITEMHEIGHT, 0, theme.Px(layout.dense ? 22 : 30));
     place(notes, layout.notes, layout.dense ? Font::Small : Font::Body);
+    place(notes_heading, layout.notes_heading, Font::Small);
+    place(status_heading, layout.status_heading, Font::Small);
     place(status, layout.status, layout.dense ? Font::Small : Font::Body);
     place(progress, layout.progress);
     place(refresh, layout.refresh, layout.dense ? Font::Small : Font::Strong);
@@ -222,7 +226,9 @@ struct MaintenancePanel::Impl {
     ShowWindow(GetDlgItem(window, prereleases), options.supports_prerelease_filter ? SW_SHOW : SW_HIDE);
     SendDlgItemMessageW(window, prereleases, BM_SETCHECK, BST_UNCHECKED, 0);
     make(L"COMBOBOX", L"", choices, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP);
+    theme.Muted(make(L"STATIC", L"Release notes & details", notes_heading, SS_NOPREFIX, Font::Small));
     make(L"EDIT", L"", notes, ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
+    theme.Muted(make(L"STATIC", L"Installation status", status_heading, SS_NOPREFIX, Font::Small));
     make(L"EDIT", L"", status, ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
     make(PROGRESS_CLASSW, L"", progress, PBS_MARQUEE, Font::Body, false);
     make(L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);

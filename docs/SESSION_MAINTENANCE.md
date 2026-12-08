@@ -122,6 +122,13 @@ runtime, parent and child processes before using `AdoptContinuation` and
 restarts sessions. Imported progress cannot change confirmed targets, arguments,
 working directories or reopen selection.
 
+The continuation is the only durable progress writer during this handoff. It
+retains each snapshot before reporting it. The original confirmed controller
+receives those authenticated snapshots through `ImportContinuationResult`, which
+validates the same captured targets and updates its display without rewriting
+recovery data. A delayed display result cannot rewind or recreate a completed
+recovery record. General `ImportPlan` retains its existing persistence behavior.
+
 Continuation authorization is installation-specific and tied to a live
 reservation owner. Only explicitly admitted child environments receive it;
 ordinary installation admission does not infer authority from an environment

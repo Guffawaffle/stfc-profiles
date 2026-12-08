@@ -1097,6 +1097,14 @@ void MaintenanceCoordinator::Restart(const MaintenanceProgress& progress, bool r
 }
 std::string MaintenanceCoordinator::ExportPlan() const { return detail::SerializeMaintenancePlan(impl_->plan); }
 void MaintenanceCoordinator::ImportPlan(std::string_view serialized) {
+  ImportPlanImpl(serialized, true);
+}
+void MaintenanceCoordinator::ImportContinuationResult(std::string_view serialized) {
+  if (!impl_->reserved || impl_->continuation || impl_->reopen_recovery)
+    Fail("invalid_operation", "Only the confirmed controller may receive continuation results.");
+  ImportPlanImpl(serialized, false);
+}
+void MaintenanceCoordinator::ImportPlanImpl(std::string_view serialized, bool retain) {
   if (impl_->reopen_recovery)
     Fail("invalid_operation", "A recovery preview cannot import shutdown or replacement intent.");
   auto plan = Decode(serialized);
@@ -1125,7 +1133,8 @@ void MaintenanceCoordinator::ImportPlan(std::string_view serialized) {
   }
   impl_->plan = std::move(plan);
   impl_->imported = true;
-  impl_->Notify({});
+  if (retain)
+    impl_->Notify({});
 }
 std::vector<MaintenanceRecoveryIntent> MaintenanceCoordinator::InterruptedReopenIntents() const {
 #if _WIN32

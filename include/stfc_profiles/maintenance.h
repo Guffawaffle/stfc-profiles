@@ -77,6 +77,10 @@ public:
   // A trusted producer must authenticate its transport and reservation owner.
   std::string ExportPlan() const;
   void ImportPlan(std::string_view serialized);
+  // The confirmed original controller may display authenticated continuation
+  // results without writing its older snapshot over the continuation's durable
+  // progress. The continuation retains intent before reporting each result.
+  void ImportContinuationResult(std::string_view serialized);
   // Only a producer-authenticated continuation may join a still-live owner's
   // reservation. The original coordinator must outlive this continuation.
   void AdoptContinuation(std::string_view authorization);
@@ -89,6 +93,7 @@ public:
   void DiscardInterruptedReopen(std::string_view recovery_id);
 
 private:
+  void ImportPlanImpl(std::string_view serialized, bool retain);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

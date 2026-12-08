@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <stfc_profiles/catalog.h>
 #include <stfc_profiles/maintenance.h>
@@ -209,6 +210,8 @@ void InterruptedReopenRecovery() {
     Throws([&]{recovery.Reserve();},"Old intent could reserve shutdown authority");
     Throws([&]{recovery.Close();},"Old intent could close games without new confirmation");
     recovery.ReserveReopenRecovery();
+    Throws([&]{recovery.ImportContinuationResult(recovery.ExportPlan());},
+           "Reopen-only recovery accepted producer continuation results");
     Throws([&]{recovery.Close();},"Reopen-only confirmation granted shutdown authority");
     Throws([&]{recovery.WithStoppedInstallation([](const auto&){});},"Reopen-only confirmation granted install authority");
     recovery.Restart([&](const auto&){f.TrackSessions();}); f.Wait(2); f.TrackSessions();
@@ -332,6 +335,65 @@ void OrdinaryRestartAndContinuation() {
   c.Release();
   Throws([&] { continuation.Restart({}, true); }, "Released maintenance authorization stayed usable");
   std::cout << "Stopped callback, authenticated continuation, ordinary restart and no-duplicate retry passed\n";
+}
+void ContinuationOwnsDurableProgress() {
+  Fixture f;
+  f.Start();
+  f.Wait(1);
+  MaintenanceCoordinator controller(f.catalog, f.game);
+  Throws([&] { controller.ImportContinuationResult(controller.ExportPlan()); },
+         "An unconfirmed controller accepted continuation results");
+  controller.Reserve();
+  controller.Close({}, nullptr, std::chrono::seconds(10));
+  const auto stopped = controller.ExportPlan();
+  const auto retained = [&] {
+    std::map<fs::path, std::string> files;
+    for (const auto& entry : fs::directory_iterator(f.catalog / ".locks")) {
+      const auto name = entry.path().filename().string();
+      if (!name.starts_with("reopen-") && !name.starts_with(".reopen-writing-"))
+        continue;
+      std::ifstream input(entry.path(), std::ios::binary);
+      files.emplace(entry.path(), std::string(std::istreambuf_iterator<char>(input), {}));
+    }
+    return files;
+  };
+  const auto before_import = retained();
+  controller.ImportPlan(stopped);
+  Check(retained() != before_import, "General plan import stopped retaining durable progress");
+  MaintenanceCoordinator continuation(f.catalog, f.game);
+  continuation.AdoptContinuation(controller.Authorization());
+  continuation.ImportPlan(stopped);
+  Throws([&] { continuation.ImportContinuationResult(stopped); },
+         "A continuation accepted the original controller's result-only operation");
+  std::size_t reports = 0;
+  continuation.Restart([&](const auto&) {
+    f.TrackSessions();
+    const auto snapshot = continuation.ExportPlan();
+    const auto before = retained();
+    Check(!before.empty(), "Continuation reported progress before retaining it");
+    controller.ImportContinuationResult(snapshot);
+    Check(controller.ExportPlan() == snapshot, "Controller did not display the continuation result");
+    Check(retained() == before, "Displaying continuation progress rewrote its durable intent");
+    controller.ImportContinuationResult(stopped); // A delayed pipe frame must not rewind recovery.
+    Check(retained() == before, "A delayed controller snapshot rewound durable continuation progress");
+    auto changed = Json::parse(snapshot);
+    changed["sessions"][0]["label"] = "Different captured target";
+    Throws([&] { controller.ImportContinuationResult(changed.dump()); },
+           "Continuation results changed a confirmed restart target");
+    Check(retained() == before, "A rejected result changed the retained continuation intent");
+    controller.ImportContinuationResult(snapshot);
+    ++reports;
+  });
+  Check(reports >= 3 && continuation.Plan().sessions[0].phase == "started",
+        "Production continuation did not report its ordinary restart");
+  const auto completed = retained();
+  controller.ImportContinuationResult(stopped);
+  Check(retained() == completed && controller.InterruptedReopenIntents().empty(),
+        "A delayed result recreated an already completed recovery intent");
+  controller.Release();
+  Throws([&] { controller.ImportContinuationResult(continuation.ExportPlan()); },
+         "A released controller accepted continuation results");
+  std::cout << "Continuation alone retains progress; parent display, delayed results and rejected targets never rewrite it passed\n";
 }
 void OrdinaryActivityObservation() {
   Fixture f;
@@ -579,6 +641,7 @@ int main(int argc, char** argv) {
     PlanCapacity();
     ThirteenSessions();
     OrdinaryRestartAndContinuation();
+    ContinuationOwnsDurableProgress();
     OrdinaryActivityObservation();
     OfficialLauncherRestart();
     InvalidRoute();

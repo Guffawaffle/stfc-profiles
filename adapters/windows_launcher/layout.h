@@ -142,7 +142,8 @@ struct MaintenanceLayout {
 struct MaintenancePanelLayout {
   int width, height, footer;
   bool compact, dense;
-  Box installed, choices, notes, status, progress, refresh, restore, close, install, installation;
+  Box installed, choices, notes_heading, notes, status_heading, status, progress, refresh, restore, close, install,
+      installation;
   std::array<Box, 2> cards;
   explicit MaintenancePanelLayout(ClientSize available)
       : width(available.width), height(available.height), footer(height - (height < 340 ? 56 : 74)),
@@ -154,12 +155,18 @@ struct MaintenancePanelLayout {
     const int notes_top = start + 24 + field + (dense ? 6 : 12);
     const int rail = footer - (dense ? 6 : 10);
     const int content_height = rail - notes_top - (dense ? 8 : 16);
-    const int notes_height = std::max(dense ? 30 : 40, content_height * 45 / 100);
+    const int notes_height = std::max(dense ? 34 : 40, content_height * 45 / 100);
+    const int heading_height = dense ? 16 : 20;
+    const int heading_gap = dense ? 2 : 4;
     installed = {24, start, width - 48, dense ? 16 : 20};
     choices = {24, start + 24, width - 48, 250};
-    notes = {24, notes_top, width - 48, notes_height};
-    status = {24, notes_top + notes_height + (dense ? 4 : 12), width - 48,
-              rail - notes_top - notes_height - (dense ? 4 : 12)};
+    notes_heading = {24, notes_top, width - 48, heading_height};
+    notes = {24, notes_top + heading_height + heading_gap, width - 48,
+             notes_height - heading_height - heading_gap};
+    const int status_top = notes_top + notes_height + (dense ? 4 : 12);
+    status_heading = {24, status_top, width - 48, heading_height};
+    status = {24, status_top + heading_height + heading_gap, width - 48,
+              rail - status_top - heading_height - heading_gap};
     progress = {24, rail, width - 48, dense ? 3 : 4};
     const int gap = dense ? 8 : 12;
     const int refresh_width = dense ? 64 : 88, restore_width = dense ? 84 : 144;
@@ -172,7 +179,7 @@ struct MaintenancePanelLayout {
     close = {restore.x + restore.width + gap, row, close_width, button_height};
     installation = InstallationFooter(width, height);
     cards = {Box{16, start - 6, width - 32, notes.y + notes.height - start + (dense ? 8 : 12)},
-             Box{16, status.y - 2, width - 32, status.height + 4}};
+             Box{16, status_heading.y - 2, width - 32, rail - status_heading.y + 4}};
   }
 };
 } // namespace stfc::profiles::windows_ui
