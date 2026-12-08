@@ -801,6 +801,8 @@ struct DisposableGame {
 struct ProducerFixture {
   std::atomic_int inspections = 0, installations = 0, restorations = 0, active = 0;
   std::atomic_bool offline = false, fail = false, held = false, release = false, cancelled = false;
+  std::atomic_bool hold_inspection = false, inspection_waiting = false, release_inspection = false;
+  std::atomic_bool observed_prereleases = false;
   std::string installed_key;
   struct Call {
     ProducerFixture& owner;
@@ -810,14 +812,21 @@ struct ProducerFixture {
     }
     ~Call() { --owner.active; }
   };
-  stfc::profiles::WindowsMaintenancePanelOptions Options() {
+  stfc::profiles::WindowsMaintenancePanelOptions Options(bool prereleases = false) {
     using namespace stfc::profiles;
     WindowsMaintenancePanelOptions options;
     options.title = L"Disposable mod maintenance";
     options.heading = L"Update & repair fixture";
-    options.inspect = [this](const std::function<bool()>&) {
+    options.supports_prerelease_filter = prereleases;
+    options.inspect = [this](const WindowsMaintenancePanelRequest& request, const std::function<bool()>&) {
       Call call(*this);
+      observed_prereleases = request.include_prereleases;
       ++inspections;
+      if (hold_inspection) {
+        inspection_waiting = true;
+        Wait([&] { return release_inspection.load(); }, "held inspection was not safely released");
+        inspection_waiting = false;
+      }
       if (fail)
         throw std::runtime_error(LongError());
       WindowsMaintenancePanelSnapshot snapshot;
@@ -831,6 +840,9 @@ struct ProducerFixture {
                                     "Install the recent fixture?", false});
         snapshot.choices.push_back({"recommended-key", "Recommended fixture", "Recommended release notes",
                                     "Install recommended", "Install the recommended fixture?", true});
+        if (request.include_prereleases)
+          snapshot.choices.push_back({"prerelease-key", "Prerelease fixture", "Prerelease release notes",
+                                      "Install prerelease", "Install the prerelease fixture?", false});
       }
       return snapshot;
     };
@@ -859,11 +871,78 @@ void PanelSelect(HWND panel, int index) {
 }
 void CloseFixture(HWND window, ProducerFixture& producer) {
   producer.release = true;
+  producer.release_inspection = true;
   for (const auto* title : {L"Confirm installation", L"Restore backup"})
     if (const auto dialog = NamedFixtureWindow(L"#32770", title))
       PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
   if (window && IsWindow(window))
     PostMessageW(window, WM_CLOSE, 0, 0);
+}
+void PrereleaseFilter(HWND window, HWND panel, ProducerFixture& producer, const Geometry& geometry) {
+  const auto filter = GetDlgItem(panel, 511);
+  Require(filter && IsWindowVisible(filter) && IsWindowEnabled(filter) && Text(filter) == L"Include prereleases"
+              && SendMessageW(filter, BM_GETCHECK, 0, 0) == BST_UNCHECKED && !producer.observed_prereleases,
+          "prerelease filter was unavailable or enabled by default");
+  FitsCurrentWorkArea(panel, {502, 503, 504, 505, 506, 507, 508, 509, 511});
+  const auto toggle_held = [&](bool include) {
+    producer.release_inspection = false;
+    producer.hold_inspection = true;
+    SendMessageW(filter, BM_CLICK, 0, 0);
+    Wait([&] { return producer.inspection_waiting.load(); }, "filter did not start a read-only inspection");
+    Require(producer.observed_prereleases == include && !IsWindowEnabled(filter)
+                && SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0
+                && !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 509)),
+            "filter change retained stale release choices or failed to freeze its inspection request");
+    const auto inspections = producer.inspections.load();
+    SendMessageW(filter, BM_SETCHECK, include ? BST_UNCHECKED : BST_CHECKED, 0);
+    SendMessageW(panel, WM_COMMAND, MAKEWPARAM(511, BN_CLICKED), reinterpret_cast<LPARAM>(filter));
+    SendMessageW(panel, WM_COMMAND, 507, 0);
+    Require(SendMessageW(filter, BM_GETCHECK, 0, 0) == (include ? BST_CHECKED : BST_UNCHECKED)
+                && producer.inspections == inspections && producer.installations == 0 && producer.restorations == 0,
+            "busy filter admitted another request, stale install, or changed its visible selection");
+    PanelUnshifted(window, geometry);
+    producer.hold_inspection = false;
+    producer.release_inspection = true;
+    PanelReady(panel);
+    PanelUnshifted(window, geometry);
+  };
+  toggle_held(true);
+  Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 3,
+          "explicit prerelease request did not populate the producer's additional choice");
+  PanelSelect(panel, 2);
+  Require(Text(GetDlgItem(panel, 504)) == L"Prerelease release notes", "prerelease row was not selectable");
+  Capture(window, L"STFC_UI_FIXTURE_PANEL_CAPTURE");
+  toggle_held(false);
+  Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 2
+              && Text(GetDlgItem(panel, 504)) == L"Recommended release notes",
+          "turning prereleases off retained the old prerelease selection");
+  producer.fail = true;
+  SendMessageW(filter, BM_CLICK, 0, 0);
+  PanelReady(panel);
+  Require(SendMessageW(filter, BM_GETCHECK, 0, 0) == BST_CHECKED && producer.observed_prereleases
+              && SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0
+              && !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 509)),
+          "failed filtered inspection restored stale release or backup choices");
+  PanelUnshifted(window, geometry);
+  producer.fail = false;
+  SendMessageW(filter, BM_CLICK, 0, 0);
+  PanelReady(panel);
+  SendMessageW(filter, BM_CLICK, 0, 0);
+  PanelReady(panel);
+  PanelSelect(panel, 2);
+  Require(producer.installations == 0 && producer.restorations == 0,
+          "changing the prerelease filter executed a maintenance operation");
+  PostMessageW(panel, WM_COMMAND, 507, 0);
+  Confirmation(L"Confirm installation", false);
+  Require(producer.installations == 0, "declining prerelease confirmation installed a choice");
+  PostMessageW(panel, WM_COMMAND, 507, 0);
+  Confirmation(L"Confirm installation", true);
+  Wait([&] { return producer.installations == 1; });
+  PanelReady(panel);
+  Require(producer.installed_key == "prerelease-key" && producer.observed_prereleases
+              && SendMessageW(filter, BM_GETCHECK, 0, 0) == BST_CHECKED,
+          "explicit prerelease install or follow-up inspection lost the selected producer request");
+  PanelUnshifted(window, geometry);
 }
 void PanelCase(std::string_view mode) {
   using namespace stfc::profiles;
@@ -875,9 +954,10 @@ void PanelCase(std::string_view mode) {
   ProducerFixture producer;
   producer.offline = mode == "offline";
   producer.held = mode == "busy";
-  auto options = producer.Options();
-  const bool standalone = mode == "standalone";
-  for (int instance = 0; instance != (standalone ? 2 : 1); ++instance) {
+  const bool prereleases = mode == "prereleases" || mode == "prereleases-standalone";
+  auto options = producer.Options(prereleases);
+  const bool standalone = mode == "standalone" || mode == "prereleases-standalone";
+  for (int instance = 0; instance != (mode == "standalone" ? 2 : 1); ++instance) {
     auto controller = std::async(std::launch::async, [&] {
       HWND window = nullptr;
       try {
@@ -910,6 +990,14 @@ void PanelCase(std::string_view mode) {
         }
         const auto geometry = Bounds(window);
         FitsCurrentWorkArea(panel, {501, 502, 503, 504, 505, 506, 507, 508, 509});
+        if (prereleases) {
+          PrereleaseFilter(window, panel, producer, geometry);
+          Require(admissions == 0 && launches == 0, "prerelease inspection launched a profile");
+          PostMessageW(window, WM_CLOSE, 0, 0);
+          return;
+        }
+        Require(!IsWindowVisible(GetDlgItem(panel, 511)) && !producer.observed_prereleases,
+                "producer without prerelease capability exposed the filter or received an opt-in");
         Require(Text(GetDlgItem(panel, 502)).find(L"Installed fixture payload") != std::wstring::npos,
                 "maintenance inspection discarded the installed state");
         const auto notes_style = GetWindowLongPtrW(GetDlgItem(panel, 504), GWL_STYLE);
@@ -1402,7 +1490,7 @@ void RunPanelCases() {
   Require(GetModuleFileNameW(nullptr, executable, 32768) != 0,
           "fixture executable unavailable");
   for (const auto *mode :
-       {L"controls", L"busy", L"offline", L"standalone", L"recovery-cancel",
+       {L"controls", L"busy", L"offline", L"standalone", L"prereleases", L"prereleases-standalone", L"recovery-cancel",
         L"recovery-diagnostic", L"recovery-slow", L"recovery-keep-no",
         L"recovery-keep-yes", L"recovery-stale", L"recovery-session-failure", L"recovery-session-dismiss"}) {
     const auto prefix = std::wstring_view(mode).starts_with(L"recovery-")

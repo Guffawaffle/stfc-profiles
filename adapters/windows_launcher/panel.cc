@@ -12,7 +12,19 @@ namespace stfc::profiles {
 namespace windows_ui {
 namespace {
 constexpr UINT panel_completed = WM_APP + 71;
-enum Control { installation = 501, installed, choices, notes, status, refresh, install, close, restore, progress };
+enum Control {
+  installation = 501,
+  installed,
+  choices,
+  notes,
+  status,
+  refresh,
+  install,
+  close,
+  restore,
+  progress,
+  prereleases
+};
 std::wstring PanelWide(std::string_view text) {
   if (text.empty())
     return {};
@@ -33,6 +45,7 @@ struct MaintenancePanel::Impl {
   WindowsMaintenancePanelOptions options;
   WindowsLauncherAppearance appearance;
   WindowsMaintenancePanelSnapshot snapshot;
+  WindowsMaintenancePanelRequest request;
   std::string selection, result;
   WindowsMaintenancePanelSnapshot pending;
   std::thread worker;
@@ -67,6 +80,7 @@ struct MaintenancePanel::Impl {
     const bool enabled = !busy && !external_busy && !confirming && !close_requested;
     EnableWindow(GetDlgItem(window, choices), enabled && !snapshot.choices.empty());
     EnableWindow(GetDlgItem(window, refresh), enabled);
+    EnableWindow(GetDlgItem(window, prereleases), enabled && options.supports_prerelease_filter);
     EnableWindow(GetDlgItem(window, install), enabled && Choice() && bool(options.install));
     EnableWindow(GetDlgItem(window, restore), enabled && !snapshot.backup_key.empty() && bool(options.restore));
     SetDlgItemTextW(window, close, L"Close");
@@ -119,18 +133,18 @@ struct MaintenancePanel::Impl {
     Buttons();
     Notify();
     try {
-      worker = std::thread([this, inspect, choice = std::move(choice), backup = std::move(backup)] {
+      worker = std::thread([this, inspect, request = request, choice = std::move(choice), backup = std::move(backup)] {
         try {
           const auto cancel = [this] { return cancelled.load(); };
           if (inspect) {
-            pending = options.inspect(cancel);
+            pending = options.inspect(request, cancel);
             pending_valid = true;
           } else if (!backup.empty())
             result = options.restore(backup);
           else
             result = options.install(choice, cancel);
           if (!inspect && !cancelled) {
-            pending = options.inspect(cancel);
+            pending = options.inspect(request, cancel);
             pending_valid = true;
           }
         } catch (const std::exception &error) {
@@ -177,7 +191,12 @@ struct MaintenancePanel::Impl {
     GetClientRect(window, &client);
     layout = MaintenancePanelLayout({MulDiv(client.right, 96, theme.dpi), MulDiv(client.bottom, 96, theme.dpi)});
     const auto place = [&](int id, Box box, Font font = Font::Body) { theme.Place(GetDlgItem(window, id), box, font); };
-    place(installed, layout.installed, layout.dense ? Font::Small : Font::Body);
+    auto installed_box = layout.installed;
+    constexpr int filter_width = 174;
+    if (options.supports_prerelease_filter)
+      installed_box.width -= filter_width + 12;
+    place(installed, installed_box, layout.dense ? Font::Small : Font::Body);
+    place(prereleases, {layout.width - 24 - filter_width, layout.installed.y, filter_width, 20});
     place(choices, layout.choices);
     SendDlgItemMessageW(window, choices, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), theme.Px(layout.dense ? 22 : 30));
     SendDlgItemMessageW(window, choices, CB_SETITEMHEIGHT, 0, theme.Px(layout.dense ? 22 : 30));
@@ -199,6 +218,9 @@ struct MaintenancePanel::Impl {
       return theme.Control(window, kind, text, id, style, {0, 0, 1, 1}, font, surface);
     };
     make(L"STATIC", L"Inspecting installation…", installed, SS_NOPREFIX);
+    make(L"BUTTON", L"Include prereleases", prereleases, BS_AUTOCHECKBOX | WS_TABSTOP);
+    ShowWindow(GetDlgItem(window, prereleases), options.supports_prerelease_filter ? SW_SHOW : SW_HIDE);
+    SendDlgItemMessageW(window, prereleases, BM_SETCHECK, BST_UNCHECKED, 0);
     make(L"COMBOBOX", L"", choices, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP);
     make(L"EDIT", L"", notes, ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
     make(L"EDIT", L"", status, ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
@@ -261,8 +283,26 @@ struct MaintenancePanel::Impl {
             state->Close();
           return 0;
         }
-        if (state->busy || state->external_busy || state->confirming || state->close_requested)
+        if (state->busy || state->external_busy || state->confirming || state->close_requested) {
+          if (id == prereleases)
+            SendDlgItemMessageW(window, prereleases, BM_SETCHECK,
+                                state->request.include_prereleases ? BST_CHECKED : BST_UNCHECKED, 0);
           return 0;
+        }
+        if (id == prereleases && HIWORD(wparam) == BN_CLICKED && state->options.supports_prerelease_filter) {
+          const bool include = SendDlgItemMessageW(window, prereleases, BM_GETCHECK, 0, 0) == BST_CHECKED;
+          if (include == state->request.include_prereleases)
+            return 0;
+          state->request.include_prereleases = include;
+          state->selection.clear();
+          state->snapshot.choices.clear();
+          state->snapshot.backup_key.clear();
+          state->snapshot.backup_confirmation.clear();
+          SendDlgItemMessageW(window, choices, CB_RESETCONTENT, 0, 0);
+          state->Selected();
+          state->Begin(true);
+          return 0;
+        }
         if (id == choices && HIWORD(wparam) == CBN_SELCHANGE) {
           state->Selected();
           return 0;

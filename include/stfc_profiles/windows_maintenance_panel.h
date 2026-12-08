@@ -19,12 +19,19 @@ struct WindowsMaintenancePanelSnapshot {
   std::string installed, details, backup_key, backup_confirmation;
   std::vector<WindowsMaintenancePanelChoice> choices;
 };
+struct WindowsMaintenancePanelRequest {
+  bool include_prereleases = false;
+};
 struct WindowsMaintenancePanelOptions {
   std::wstring title = L"Update & repair", heading = L"Update & repair";
+  // Explicit producer capability. The view only forwards the player's filter;
+  // the producer owns release eligibility and all install/revalidation policy.
+  bool supports_prerelease_filter = false;
   // These callbacks run on one owned worker. Inspection must preserve useful
   // offline state when optional choice discovery fails. Callbacks revalidate
   // their own authority; the view's copied keys and cancellation are advisory.
-  std::function<WindowsMaintenancePanelSnapshot(const std::function<bool()> &)> inspect;
+  std::function<WindowsMaintenancePanelSnapshot(const WindowsMaintenancePanelRequest &, const std::function<bool()> &)>
+      inspect;
   std::function<std::string(const WindowsMaintenancePanelChoice &, const std::function<bool()> &)> install;
   std::function<std::string(std::string_view)> restore;
 };
