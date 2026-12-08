@@ -290,6 +290,21 @@ void ExplicitBackupRepairKeepsEvidenceWhenReplacementFails()
   Check(Bytes(evidence/"primary.bin")==bad && Bytes(f.File(id))==good,"retry after unlock could not recover");
 }
 #endif
+void InterruptedPreferencePublicationRemainsRepairable()
+{
+  Fixture f;const auto id=f.Create("Synthetic interrupted repair");
+  {SessionLease lease(f.root,id);ProfilePrefsStore store(f.root,id,ProfileOpenMode::New,lease);store.SetInt(u"kept",9);store.FinishNewProfile();lease.MarkReady();}
+  const auto good=Bytes(f.File(id));auto backup=f.File(id);backup+=".bak";
+  std::ofstream(backup,std::ios::binary)<<good;std::ofstream(f.File(id),std::ios::binary)<<"damaged primary";
+  ProfileRepairLease lease(f.root,id);
+  const auto evidence=lease.Directory()/"player_prefs.recovery.interrupted";fs::create_directory(evidence);
+  Throws([&]{detail::RestorePrefsBackup(backup,f.File(id),evidence,[]{throw std::runtime_error("interrupted before publication");});},"Preservation interruption was not injected");
+  Check(fs::hard_link_count(f.File(id))==1,"Interrupted repair linked the installed primary to evidence");
+  Check(Bytes(f.File(id))=="damaged primary"&&Bytes(backup)==good,"Interrupted repair changed original files");
+  const auto status=ProfilePrefsStore::InspectRecovery(f.root,id,lease);Check(!status.primaryValid&&status.backupValid,"Interrupted repair blocked new inspection");
+  const auto retry=ProfilePrefsStore::RestoreBackup(f.root,id,lease);
+  Check(Bytes(retry/"primary.bin")=="damaged primary"&&Bytes(f.File(id))==good,"Interrupted repair could not retry");
+}
 void RootAliasesPreserveLeaseIdentity()
 {
   Fixture f;const auto id=f.Create("Synthetic Root Alias");
@@ -407,7 +422,7 @@ int main()
     EstablishedVersionOneRemainsReadable();NativeImportRetainsUnitySemantics();PersistenceAndEncryption();MissingEstablishedDataNeverReinitializes();WrongIdentityAndLeaseRefused();
     StableLeaseExcludesWritersAndMoves();RecoveryValidatesBeforeReplacing();RootAliasesPreserveLeaseIdentity();InterruptedFirstUsePreservesCommittedValues();
     ExplicitBackupRepairPreservesEvidence();ExplicitBackupRepairRejectsInvalidIdentity();
-    ExplicitBackupRepairHandlesMissingAndHealthyPrimary();
+    ExplicitBackupRepairHandlesMissingAndHealthyPrimary();InterruptedPreferencePublicationRemainsRepairable();
 #if _WIN32
     ExplicitBackupRepairKeepsEvidenceWhenReplacementFails();
 #endif

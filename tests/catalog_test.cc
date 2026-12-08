@@ -685,6 +685,11 @@ void InterruptedCatalogRecovery()
   std::ofstream(f.root/"profiles"/"unexpected.txt")<<large;
   repaired=repair(inspect("unexpected.txt"),"quarantine");Check(repaired.value("ok",false),repaired.dump());
   Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/"entry")==large,"Unexpected file could not be retained");
+  for(const auto& fileName:std::vector<std::string>{std::string(32,'e'),".create-"+std::string(32,'f')}) {
+    std::ofstream(f.root/"profiles"/fileName)<<"opaque profile-shaped file";
+    repaired=repair(inspect(fileName),"quarantine");Check(repaired.value("ok",false),repaired.dump());
+    Check(FixtureBytes(fs::u8path(repaired.at("preservedAt").get<std::string>())/"entry")=="opaque profile-shaped file","Profile-shaped ordinary file was not preserved");
+  }
   const auto importedId=std::string(32,'d'),importedName=".import-"+importedId;const auto imported=f.root/"profiles"/importedName;
   fs::create_directory(imported);auto importedMetadata=Json::parse(original);importedMetadata["preferencesInitialized"]=true;
   ProfilePrefsStore::CreateImported(imported,importedId,{{u"synthetic",4,{1,0,0,0}}});

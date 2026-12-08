@@ -119,7 +119,7 @@ void CheckMacLoaderEntitlements(const std::filesystem::path& executable)
       throw CatalogError("loader_entitlements", "The selected game needs loader entitlements. Open it with the community-mod launcher first.");
   }
 }
-pid_t SpawnMacProfileSuspended(const std::filesystem::path& executable,
+pid_t SpawnMacProfile(const std::filesystem::path& executable,
                               const std::filesystem::path& library, std::string_view id,
                               const std::filesystem::path& log,
                               std::optional<BrowserLaunchOptions> browser)
@@ -143,8 +143,8 @@ pid_t SpawnMacProfileSuspended(const std::filesystem::path& executable,
   if (posix_spawnattr_init(&attributes) != 0)
     throw CatalogError("launch_failed", "Could not initialize the Mac profile launch.");
   struct Destroy { posix_spawnattr_t* value; ~Destroy() { posix_spawnattr_destroy(value); } } destroy{&attributes};
-  if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_START_SUSPENDED | POSIX_SPAWN_CLOEXEC_DEFAULT) != 0)
-    throw CatalogError("launch_failed", "Could not suspend the Mac game for profile admission.");
+  if (posix_spawnattr_setflags(&attributes, POSIX_SPAWN_CLOEXEC_DEFAULT) != 0)
+    throw CatalogError("launch_failed", "Could not prepare Mac profile launch attributes.");
   posix_spawn_file_actions_t actions;
   if (posix_spawn_file_actions_init(&actions) != 0)
     throw CatalogError("launch_failed", "Could not initialize Mac launch streams.");

@@ -167,11 +167,30 @@ void RecoverySessionsView(HWND owner, const std::filesystem::path& game)
   for (const auto& intent : intents) labels.push_back(Wide(intent.phase + "\n" + std::to_string(intent.session_count) + " captured sessions. " + intent.problem));
   const int selected = RecoveryChoose(owner, L"Review interrupted session reopening", L"Saved intent cannot close games. Running sessions remain running.", labels);
   if (selected < 0) return;
+  const auto& intent=intents.at(selected);
+  const bool invalid=!intent.problem.empty();
+  const auto action=RecoveryChoose(owner,L"Choose saved-group recovery",Wide(intent.problem),invalid
+      ?std::vector<std::wstring>{L"Set this saved group aside\nPreserve its original bytes without reopening or closing games."}
+      :std::vector<std::wstring>{L"Review and reopen stopped members",L"Set this saved group aside\nPreserve its original bytes without reopening or closing games."});
+  if(action<0)return;
+  if(invalid||action==1) {
+    if(!RecoveryConfirm(owner,L"Set this saved group aside?\n\nIts original bytes will be retained. No game will be opened or closed."))return;
+    RecoveryWork(owner,[&]{coordinator.DiscardInterruptedReopen(intent.id);});return;
+  }
   RecoveryWork(owner,[&]{coordinator.ReviewInterruptedReopen(intents.at(selected).id);});
   std::wstring details;
   for (const auto& session : coordinator.Plan().sessions) details += Wide(session.label) + L"\n";
   if (!RecoveryConfirm(owner, L"Reopen the stopped members of this saved group?\n\n" + details)) return;
-  RecoveryWork(owner,[&]{coordinator.ReserveReopenRecovery();coordinator.Restart();coordinator.Release();});
+  std::string failures;
+  RecoveryWork(owner,[&]{
+    coordinator.ReserveReopenRecovery();coordinator.Restart();
+    for(const auto& session:coordinator.Plan().sessions)
+      if(session.phase=="restart-failed"||session.phase=="needs-attention")
+        failures+=session.label+": "+session.message+"\n";
+    coordinator.Release();
+  });
+  if(!failures.empty())throw std::runtime_error("Some sessions could not reopen:\n"+failures
+      +"\nThe group is retained. Correct the reported problem, then review this group again to retry. Running sessions will not be duplicated.");
 }
 } // namespace
 void ShowWindowsProfileRecovery(const std::filesystem::path& game, HWND owner)

@@ -985,14 +985,12 @@ Json LaunchOrdinary(const fs::path& root, const Json& request)
   auto environment = detail::MaintenanceChildEnvironment(authorization);
   STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                      CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(), game.c_str(), &startup, &process))
+                      CREATE_UNICODE_ENVIRONMENT, environment.data(), game.c_str(), &startup, &process))
     Fail("launch_failed", "Windows could not start the selected game executable.");
   Json identity;
   try {
     identity = Process(process.dwProcessId, "launch-ordinary.child");
     if (identity.is_null()) Fail("game_exited", "The ordinary game process exited during startup.");
-    if (ResumeThread(process.hThread) == static_cast<DWORD>(-1))
-      Fail("launch_failed", "Windows could not resume the selected game.");
   } catch (...) {
     TerminateProcess(process.hProcess, 190); CloseHandle(process.hThread); CloseHandle(process.hProcess); throw;
   }
@@ -1088,15 +1086,17 @@ Json Launch(const fs::path& root, const Json& request)
     }
     auto environment = detail::MaintenanceChildEnvironment(authorization);
     STARTUPINFOW startup{}; startup.cb = sizeof(startup); PROCESS_INFORMATION process{};
+    // The child takes this same catalog lock before touching isolated state.
+    // Starting normally avoids an unresumable orphan if its launcher dies
+    // between creation and receipt publication. It still isolates or fails.
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
-                        CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, environment.data(), working_directory.c_str(), &startup, &process))
+                        CREATE_UNICODE_ENVIRONMENT, environment.data(), working_directory.c_str(), &startup, &process))
       Fail("launch_failed", "Windows could not start the selected game executable.");
     try {
-      identity = Process(process.dwProcessId, "launch.suspended-child");
+      identity = Process(process.dwProcessId, "launch.created-child");
+      if(identity.is_null())Fail("game_exited","The game exited during profile startup.");
       Publish(root, id, identity, "pending");
       // The child's early admission waits for catalog publication to finish.
-      if (ResumeThread(process.hThread) == static_cast<DWORD>(-1))
-        Fail("launch_failed", "Windows could not resume the selected game.");
     } catch (...) {
       TerminateProcess(process.hProcess, 190); CloseHandle(process.hThread); CloseHandle(process.hProcess); throw;
     }
@@ -1120,14 +1120,13 @@ Json Launch(const fs::path& root, const Json& request)
     Plain(logs, true);
     const auto log = logs / "Player.log";
     if (fs::exists(fs::symlink_status(log))) Plain(log, false);
-    const auto child = detail::SpawnMacProfileSuspended(executable, runtime, id, log, browser);
+    const auto child = detail::SpawnMacProfile(executable, runtime, id, log, browser);
     try {
-      identity = Process(static_cast<std::uint32_t>(child), "launch.suspended-child");
+      identity = Process(static_cast<std::uint32_t>(child), "launch.created-child");
       if (identity.is_null()) Fail("game_exited", "The Mac game exited during startup.");
       Publish(root, id, identity, "pending");
-      if (kill(child, SIGCONT) != 0) Fail("launch_failed", "Could not resume the selected Mac game.");
     } catch (...) {
-      // Only this still-suspended owned child is terminated on publication failure.
+      // The catalog lock still excludes this exact owned child's admission.
       kill(child, SIGKILL); waitpid(child, nullptr, 0); throw;
     }
 #endif

@@ -1058,6 +1058,19 @@ bool RecoveryTextContains(HWND dialog, std::wstring_view text) {
       reinterpret_cast<LPARAM>(&search));
   return search.found;
 }
+HWND RecoveryAcknowledgement(HWND dialog) {
+  HWND result = nullptr;
+  EnumChildWindows(dialog, [](HWND child, LPARAM value) -> BOOL {
+    wchar_t kind[32]{};
+    GetClassNameW(child, kind, 32);
+    if (std::wstring_view(kind) == L"Button" && Text(child) == L"OK") {
+      *reinterpret_cast<HWND*>(value) = child;
+      return FALSE;
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&result));
+  return result;
+}
 void CloseRecoveryDialogs() {
   // Only this fixture's windows. A held progress action must finish before its
   // dialog closes, so release the fake sink before unwinding the modal chain.
@@ -1102,8 +1115,11 @@ void RecoveryCase(std::string_view mode) {
       Wait(
           [&] {
             window = FixtureWindow();
-            return window && IsWindowEnabled(GetDlgItem(window, 106)) &&
-                   GetDlgItem(window, 115);
+            return window && IsWindowVisible(window) &&
+                   IsWindowEnabled(GetDlgItem(window, 106)) &&
+                   IsWindowVisible(GetDlgItem(window, 115)) &&
+                   IsWindowEnabled(GetDlgItem(window, 115)) &&
+                   SendDlgItemMessageW(window, 101, CB_GETCOUNT, 0, 0) == 3;
           },
           "picker Repair entry did not become available");
       const auto geometry = Bounds(window);
@@ -1164,14 +1180,14 @@ void RecoveryCase(std::string_view mode) {
                 [&] {
                   error =
                       NamedFixtureWindow(L"#32770", L"STFC Profiles repair");
-                  return error && GetDlgItem(error, IDOK) &&
+                  return error && RecoveryAcknowledgement(error) &&
                          RecoveryTextContains(error,
                                               L"Fixture interrupted metadata");
                 },
                 "unrepairable diagnostic entry did not explain its refusal");
             Require(recovery_attempts == 0 && recovery_applied == 0,
                     "diagnostic-only entry reached a mutation boundary");
-            PostMessageW(error, WM_COMMAND, IDOK, 0);
+            PostMessageW(error, WM_COMMAND, GetDlgCtrlID(RecoveryAcknowledgement(error)), 0);
           } else {
             const auto actions = RecoveryDialog(L"Choose a recovery action");
             Require(Row(GetDlgItem(actions, 1101), 0) ==
@@ -1195,7 +1211,7 @@ void RecoveryCase(std::string_view mode) {
                   [&] {
                     error =
                         NamedFixtureWindow(L"#32770", L"STFC Profiles repair");
-                    return error && GetDlgItem(error, IDOK) &&
+                    return error && RecoveryAcknowledgement(error) &&
                            RecoveryTextContains(error,
                                                 L"Fixture selection changed");
                   },
@@ -1204,7 +1220,7 @@ void RecoveryCase(std::string_view mode) {
               Require(
                   recovery_attempts == 1 && recovery_applied == 0,
                   "stale recovery selection was treated as an applied repair");
-              PostMessageW(error, WM_COMMAND, IDOK, 0);
+              PostMessageW(error, WM_COMMAND, GetDlgCtrlID(RecoveryAcknowledgement(error)), 0);
             }
           }
         }
@@ -1228,6 +1244,17 @@ void RecoveryCase(std::string_view mode) {
       Unshifted(window, geometry);
       PostMessageW(window, WM_CLOSE, 0, 0);
     } catch (...) {
+      EnumWindows([](HWND candidate, LPARAM) -> BOOL {
+        DWORD process = 0;
+        GetWindowThreadProcessId(candidate, &process);
+        if (process != GetCurrentProcessId()) return TRUE;
+        std::wcerr << L"Recovery fixture window: " << Text(candidate) << L'\n';
+        EnumChildWindows(candidate, [](HWND child, LPARAM) -> BOOL {
+          if (!Text(child).empty()) std::wcerr << L"  " << GetDlgCtrlID(child) << L": " << Text(child) << L'\n';
+          return TRUE;
+        }, 0);
+        return TRUE;
+      }, 0);
       CloseRecoveryDialogs();
       if (window)
         PostMessageW(window, WM_CLOSE, 0, 0);
@@ -1243,6 +1270,133 @@ void RecoveryCase(std::string_view mode) {
   controller.get();
   std::cout << "Native User32 profile recovery case passed: " << mode << '\n';
 }
+void SessionRecoveryCase(std::string_view mode) {
+  ui_thread = GetCurrentThreadId();
+  allow_inspection = true;
+  const bool dismiss = mode == "dismiss";
+  panel_session_fixture::Reset(dismiss);
+  auto controller = std::async(std::launch::async, [dismiss] {
+    HWND window = nullptr;
+    try {
+      Wait([&] {
+        window = FixtureWindow();
+        return window && IsWindowVisible(window) && IsWindowEnabled(GetDlgItem(window, 106))
+               && IsWindowVisible(GetDlgItem(window, 115)) && IsWindowEnabled(GetDlgItem(window, 115))
+               && SendDlgItemMessageW(window, 101, CB_GETCOUNT, 0, 0) == 3;
+      }, "session recovery picker did not become ready");
+      const auto geometry = Bounds(window);
+      PostMessageW(window, WM_COMMAND, MAKEWPARAM(115, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(window, 115)));
+      auto menu = RecoveryDialog(L"Repair Profiles");
+      const auto choose_intent = [&](HWND current_menu) {
+        ChooseRecovery(current_menu, 4);
+        const auto groups = RecoveryDialog(L"Review interrupted session reopening");
+        Require(SendDlgItemMessageW(groups, 1101, CB_GETCOUNT, 0, 0) == 1,
+                "interrupted session group was omitted from the actual recovery wizard");
+        if (dismiss)
+          Require(Text(GetDlgItem(groups, 1102)).find(L"cannot be authenticated") != std::wstring::npos,
+                  "corrupt saved intent did not retain its visible diagnostic");
+        ChooseRecovery(groups);
+        return RecoveryDialog(L"Choose saved-group recovery");
+      };
+      const auto confirm_choice = [&](HWND actions, int row, bool accept) {
+        ChooseRecovery(actions, row);
+        const auto confirm = RecoveryDialog(L"Confirm STFC Profiles repair");
+        Require(GetDlgItem(confirm, IDYES) && GetDlgItem(confirm, IDNO)
+                    && LOWORD(SendMessageW(confirm, DM_GETDEFID, 0, 0)) == IDNO,
+                "saved-session action lacks a fresh Yes/No confirmation with default No");
+        Require(panel_session_fixture::reservations == 0 && panel_session_fixture::restarts == 0
+                    && panel_session_fixture::dismissals == 0,
+                "saved-session action executed before its explicit confirmation");
+        if (dismiss)
+          Require(RecoveryTextContains(confirm, L"Set this saved group aside?"),
+                  "intent dismissal was confused with a session restart confirmation");
+        else
+          Require(RecoveryTextContains(confirm, L"Fixture already reopened")
+                      && RecoveryTextContains(confirm, L"Fixture stopped profile"),
+                  "session confirmation lost the exact reviewed group");
+        PostMessageW(confirm, WM_COMMAND, accept ? IDYES : IDNO, 0);
+      };
+      auto actions = choose_intent(menu);
+      if (dismiss) {
+        Require(SendDlgItemMessageW(actions, 1101, CB_GETCOUNT, 0, 0) == 1
+                    && Row(GetDlgItem(actions, 1101), 0) == L"Set this saved group aside",
+                "corrupt intent was offered as runnable reopen authority");
+        confirm_choice(actions, 0, false);
+        menu = RecoveryDialog(L"Repair Profiles");
+        {
+          std::lock_guard lock(panel_session_fixture::state_mutex);
+          Require(panel_session_fixture::active_bytes == panel_session_fixture::intent_bytes
+                      && panel_session_fixture::retained_bytes.empty(),
+                  "declining dismissal changed the synthetic intent bytes");
+        }
+        Require(panel_session_fixture::dismissals == 0, "declining dismissal reached the destructive boundary");
+        actions = choose_intent(menu);
+        confirm_choice(actions, 0, true);
+        menu = RecoveryDialog(L"Repair Profiles");
+        Require(panel_session_fixture::dismissals == 1 && panel_session_fixture::reviews == 0
+                    && panel_session_fixture::reservations == 0 && panel_session_fixture::restarts == 0
+                    && panel_session_fixture::releases == 0,
+                "corrupt-intent dismissal attempted reopening or reused shutdown authority");
+        {
+          std::lock_guard lock(panel_session_fixture::state_mutex);
+          Require(panel_session_fixture::selected_id == panel_session_fixture::intent_id
+                      && panel_session_fixture::retained_bytes == panel_session_fixture::intent_bytes
+                      && panel_session_fixture::active_bytes.empty(),
+                  "confirmed dismissal lost original bytes or selected a different synthetic intent");
+        }
+      } else {
+        Require(SendDlgItemMessageW(actions, 1101, CB_GETCOUNT, 0, 0) == 2
+                    && Row(GetDlgItem(actions, 1101), 0) == L"Review and reopen stopped members"
+                    && Row(GetDlgItem(actions, 1101), 1) == L"Set this saved group aside",
+                "healthy saved group lost its separate reopen and preserve-first dismissal choices");
+        confirm_choice(actions, 0, true);
+        HWND error = nullptr;
+        Wait([&] {
+          error = NamedFixtureWindow(L"#32770", L"STFC Profiles repair");
+          return error && RecoveryAcknowledgement(error) && RecoveryTextContains(error, L"Some sessions could not reopen:")
+                 && RecoveryTextContains(error, L"Fixture stopped profile: Fixture runtime admission refused this stopped member.")
+                 && RecoveryTextContains(error, L"Running sessions will not be duplicated.");
+        }, "per-row restart failure was silently treated as successful recovery");
+        Require(panel_session_fixture::reviews == 1 && panel_session_fixture::reservations == 1
+                    && panel_session_fixture::restarts == 1 && panel_session_fixture::releases == 1
+                    && !panel_session_fixture::reserved,
+                "reopen recovery skipped fresh review/reservation or leaked its ownership");
+        {
+          std::lock_guard lock(panel_session_fixture::state_mutex);
+          const auto& plan = panel_session_fixture::final_plan;
+          Require(panel_session_fixture::selected_id == panel_session_fixture::intent_id && plan.sessions.size() == 2
+                      && plan.sessions.at(0).phase == "restarted"
+                      && plan.sessions.at(0).restarted_process_id == 4242
+                      && plan.sessions.at(0).restarted_started == 42001
+                      && plan.sessions.at(1).phase == "restart-failed"
+                      && panel_session_fixture::active_bytes == panel_session_fixture::intent_bytes,
+                  "partial reopen lost successful-member identity or the retryable saved group");
+        }
+        PostMessageW(error, WM_COMMAND, GetDlgCtrlID(RecoveryAcknowledgement(error)), 0);
+        menu = RecoveryDialog(L"Repair Profiles");
+      }
+      Require(panel_session_fixture::closes == 0 && panel_session_fixture::applies == 0
+                  && admissions == 0 && launches == 0 && recovery_attempts == 0,
+              "session recovery entered game closure/apply/launch or unrelated catalog mutation");
+      PostMessageW(menu, WM_COMMAND, IDCANCEL, 0);
+      Wait([&] { return IsWindowEnabled(window) && IsWindowEnabled(GetDlgItem(window, 106)); },
+           "session recovery did not return to its picker");
+      Unshifted(window, geometry);
+      PostMessageW(window, WM_CLOSE, 0, 0);
+    } catch (...) {
+      CloseRecoveryDialogs();
+      if (window) PostMessageW(window, WM_CLOSE, 0, 0);
+      throw;
+    }
+  });
+  stfc::profiles::ShowWindowsLauncher(L"C:/fixture/game", [] {
+    ++admissions;
+    throw std::runtime_error("Session recovery fixture unexpectedly attempted a real game launch.");
+    return std::unique_ptr<stfc::profiles::LauncherAdmission>{};
+  });
+  controller.get();
+  std::cout << "Native saved-session recovery case passed: " << mode << '\n';
+}
 void RunPanelCases() {
   wchar_t executable[32768]{};
   Require(GetModuleFileNameW(nullptr, executable, 32768) != 0,
@@ -1250,7 +1404,7 @@ void RunPanelCases() {
   for (const auto *mode :
        {L"controls", L"busy", L"offline", L"standalone", L"recovery-cancel",
         L"recovery-diagnostic", L"recovery-slow", L"recovery-keep-no",
-        L"recovery-keep-yes", L"recovery-stale"}) {
+        L"recovery-keep-yes", L"recovery-stale", L"recovery-session-failure", L"recovery-session-dismiss"}) {
     const auto prefix = std::wstring_view(mode).starts_with(L"recovery-")
                             ? L" --"
                             : L" --panel-";
@@ -1280,7 +1434,9 @@ void RunPanelCases() {
 
 int main(int argc, char** argv) try {
   if (argc == 2 && std::string_view(argv[1]).starts_with("--recovery-")) {
-    RecoveryCase(std::string_view(argv[1]).substr(11));
+    const auto mode = std::string_view(argv[1]).substr(11);
+    if (mode.starts_with("session-")) SessionRecoveryCase(mode.substr(8));
+    else RecoveryCase(mode);
     return 0;
   }
   if (argc == 2 && std::string_view(argv[1]).starts_with("--panel-")) {

@@ -61,3 +61,14 @@ Windows disposable tests cover metadata/staging repair, retained identity,
 stale/active refusal, first-journal publication interruptions and existing commit
 and rollback checkpoints. Mac catalog/preference branches require native Mac
 qualification; Windows evidence does not establish it.
+
+The explicit local owner-death fixture pauses the production catalog immediately
+after process creation, kills that disposable owner and checks that its ordinary
+or named child can proceed. Named state still requires the normal immutable-ID
+lease and protected-store admission. Run this separately from product targets:
+
+```text
+xmake f -P tests -F launch_owner_fixture.lua -p windows -a x64 -m release -o ../artifacts/launch-owner/build -y
+xmake build -P tests -F launch_owner_fixture.lua -y
+xmake run -P tests -F launch_owner_fixture.lua launch-owner-death-tests PATH_TO_DISPOSABLE_PROFILE_RUNTIME_DLL
+```

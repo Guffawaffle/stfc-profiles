@@ -120,21 +120,19 @@ int main(int argc, char** argv)
     const auto marker = fixture / "injected.txt";
     setenv("STFC_PROFILES_TEST_INJECTION", marker.c_str(), 1);
     setenv("DYLD_LIBRARY_PATH", "/synthetic/untrusted", 1);
-    const auto child = detail::SpawnMacProfileSuspended(fs::canonical(argv[0]), library,
+    const auto child = detail::SpawnMacProfile(fs::canonical(argv[0]), library,
         "00000000000000000000000000000000", fixture / "Player.log");
     struct Child { pid_t pid; ~Child() { if (pid > 0) { kill(pid, SIGKILL); waitpid(pid, nullptr, 0); } } } owned{child};
     char image[PROC_PIDPATHINFO_MAXSIZE]{};
     Check(proc_pidpath(child, image, sizeof(image)) > 0 && fs::path(image) == fs::canonical(argv[0]),
           "suspended process identity unavailable");
     Check(!fs::exists(marker), "runtime initialized before pending publication");
-    Check(kill(child, SIGCONT) == 0, "resume failed");
     int status = 0; Check(waitpid(child, &status, 0) == child, "child wait failed"); owned.pid = 0;
     Check(WIFEXITED(status) && WEXITSTATUS(status) == 0 && fs::exists(marker), "native injection/arguments failed");
     for(const auto app:{BrowserApp::kChrome,BrowserApp::kEdge}) for(const auto mode:{BrowserMode::kIsolated,BrowserMode::kIncognitoTest}) {
       const auto log=fixture/(std::string(BrowserAppToken(app))+"-"+std::string(BrowserModeToken(mode))+".log");
-      owned.pid=detail::SpawnMacProfileSuspended(fs::canonical(argv[0]),library,
+      owned.pid=detail::SpawnMacProfile(fs::canonical(argv[0]),library,
           "00000000000000000000000000000000",log,BrowserLaunchOptions{app,mode});
-      Check(kill(owned.pid,SIGCONT)==0,"explicit-browser child resume failed");
       Check(waitpid(owned.pid,&status,0)==owned.pid,"explicit-browser child wait failed");owned.pid=0;
       Check(WIFEXITED(status) && WEXITSTATUS(status)==0,"explicit browser flags were not accepted by the native child");
       std::ifstream result(log.string()+".browser");const std::string received{std::istreambuf_iterator<char>(result),{}};

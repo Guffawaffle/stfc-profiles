@@ -171,13 +171,14 @@ void RecoverPrefsBackup(const std::filesystem::path& backup, const std::filesyst
     throw std::runtime_error("could not restore isolated preferences backup");
 }
 void RestorePrefsBackup(const std::filesystem::path& backup, const std::filesystem::path& target,
-                        const std::filesystem::path& preserved_directory)
+                        const std::filesystem::path& preserved_directory,const std::function<void()>& after_preservation)
 {
   const auto encrypted = ReadEncryptedFile(backup);
   const auto retained = preserved_directory / "backup.bin";
   const auto staged = preserved_directory / "restore.bin";
   WriteEncryptedFile(retained, encrypted);
   WriteEncryptedFile(staged, encrypted);
+  if(after_preservation)after_preservation();
   if (std::filesystem::exists(target)) {
     const auto primary = preserved_directory / "primary.bin";
     if (!ReplaceFileW(target.c_str(), staged.c_str(), primary.c_str(), 0, nullptr, nullptr))

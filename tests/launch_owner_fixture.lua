@@ -1,0 +1,13 @@
+-- Explicit local fixture project; never included in the product or CI targets.
+set_project("stfc-profiles-launch-owner-fixture")
+set_languages("c++23")
+set_runtimes("MT")
+add_rules("mode.release")
+includes("../xmake/library.lua")
+target("launch-owner-death-tests")
+    set_kind("binary")
+    set_exceptions("cxx")
+    add_deps("stfc-profiles-core")
+    add_files("launch_owner_death_test.cc")
+    add_syslinks("uuid")
+target_end()

@@ -151,7 +151,7 @@ Json InspectRecoveryEntry(const fs::path& root, std::string_view scope, std::str
     result["healthy"] = true; result["name"] = entry.public_data.at("name");
   } catch (const std::exception& error) { result["problem"] = error.what(); }
   bool valid_primary = false;
-  if (!id.empty()) {
+  if (!id.empty() && fs::is_directory(fs::symlink_status(directory))) {
     try {
       const auto entry = Load(root, id, archived, true, directory);
       result["name"] = entry.public_data.at("name"); valid_primary = true;

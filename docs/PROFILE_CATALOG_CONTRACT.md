@@ -204,7 +204,7 @@ and `procPidinfo` with numeric `result`, `errno` and `expectedBytes`. Optional
 `kill` and `procPidpath` objects each hold numeric `result` and `errno`; omission
 means the API was not called. Each errno is captured immediately at its call,
 after clearing stale errno. Stages distinguish preflight game/browser records,
-the still-suspended owned child, readiness observations, runtime admission and
+the newly created owned child, readiness observations, runtime admission and
 browser admission. This evidence contains no executable path, command arguments,
 account data or browser URL. It does not weaken unknown-process rejection or
 add retries. `SessionLease::DisplayName()` is an advisory snapshot of validated
