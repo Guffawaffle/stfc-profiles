@@ -5,6 +5,7 @@
 #include <shlobj.h>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 namespace fs=std::filesystem;
@@ -23,7 +24,10 @@ BOOL WINAPI RecoveryCreateProcessW(LPCWSTR app,LPWSTR command,LPSECURITY_ATTRIBU
 {
   const auto result=CreateProcessW(app,command,process_security,thread_security,inherit,flags,environment,directory,startup,child);
   if(result&&!owner_checkpoint.empty()){
-    std::ofstream(owner_checkpoint)<<child->dwProcessId<<' '<<flags;
+    auto writing=owner_checkpoint;writing+=".writing";
+    std::ofstream output(writing);output<<child->dwProcessId<<' '<<flags;output.close();
+    if(!output)throw std::runtime_error("Could not write disposable owner checkpoint");
+    fs::rename(writing,owner_checkpoint); // Publish only the complete PID/flags.
     Sleep(INFINITE); // The parent deliberately kills this disposable owner.
   }
   return result;
