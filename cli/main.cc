@@ -326,7 +326,7 @@ int Run(const std::vector<std::string>& input)
     if (args.operation=="--internal-browser") return InternalBrowser(args);
 #endif
     if (args.values.contains("--browser") || args.values.contains("--browser-mode")) {
-      if (args.operation!="launch") throw std::runtime_error("browser options apply only to macOS profile launch");
+      if (args.operation!="launch" && args.operation!="launcher-launch") throw std::runtime_error("browser options apply only to macOS profile launch");
 #if !__APPLE__
       throw std::runtime_error("browser options apply only to macOS profile launch");
 #endif
