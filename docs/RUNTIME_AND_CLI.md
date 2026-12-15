@@ -15,7 +15,7 @@ stfc-profiles register-installation "Primary" --game <directory>
 stfc-profiles installation-paths --installation <id>
 stfc-profiles list
 stfc-profiles list --archived
-stfc-profiles launcher-state [--archived] [--json]
+stfc-profiles launcher-state [--game <directory>] [--archived] [--json]
 stfc-profiles launcher-launch --profile <id> --game <directory> [--json]
 stfc-profiles create "Science" [--game <directory> | --installation <id>]
 stfc-profiles users [--json] [--approve-elevation]
@@ -35,6 +35,18 @@ stfc-profiles game check [--game <directory> | --profile <id>]
 stfc-profiles game update [--game <directory> | --profile <id>] [--expected-version <number>]
 stfc-profiles game recover [--game <directory> | --profile <id>]
 ```
+
+On macOS, `launcher-state --all-games --json` checks ordinary activity across
+all copies of Star Trek Fleet Command for this user. Use it before launching
+Default because those copies share an ordinary login. Use `--game` alone for
+one installation. With neither flag, `ordinaryActivity` stays `ordinary`.
+
+For a named macOS profile, `launcher-launch --profile <id> --game <directory>
+--runtime <dylib> --expected-revision <revision>` checks the selected profile's
+revision and requires the canonical app path to match any saved game directory.
+On `stale_revision`, refresh the profile and check its saved app. Omit this
+option to retain explicit launch overrides
+without a revision check. Browser choices work with either form.
 
 `default` ensures the catalog-owned Windows setup descriptor without copying
 account data. `resolve-default` only resolves its existing immutable ID. The

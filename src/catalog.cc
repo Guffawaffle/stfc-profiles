@@ -881,13 +881,17 @@ std::wstring Quote(std::wstring_view argument)
   output.append(slashes * 2, L'\\'); output += L'\"'; return output;
 }
 #else
-std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& sessions)
+std::string OrdinaryActivity(const fs::path&, const std::optional<fs::path>& game, const Json& sessions)
 {
   try {
-    if (!game.is_absolute()) return "unavailable";
-    const auto directory = fs::canonical(game);
-    const auto expected = fs::canonical(directory / "Star Trek Fleet Command");
-    if (expected.parent_path() != directory) return "unavailable";
+    constexpr std::string_view game_name = "Star Trek Fleet Command";
+    fs::path directory, expected;
+    if (game) {
+      if (!game->is_absolute()) return "unavailable";
+      directory = fs::canonical(*game);
+      expected = fs::canonical(directory / game_name);
+      if (expected.parent_path() != directory) return "unavailable";
+    }
     const auto user = static_cast<std::uint32_t>(geteuid());
     const int needed = proc_listpids(PROC_UID_ONLY, user, nullptr, 0);
     if (needed <= 0 || needed > 1024 * 1024)
@@ -904,17 +908,22 @@ std::string OrdinaryActivity(const fs::path&, const fs::path& game, const Json& 
       char candidate[PROC_PIDPATHINFO_MAXSIZE]{};
       if (proc_pidpath(pid, candidate, sizeof(candidate)) <= 0) {
         char name[1024]{};
-        if (proc_name(pid, name, sizeof(name)) > 0 && expected.filename() == name) unavailable = true;
+        if (proc_name(pid, name, sizeof(name)) > 0 && (game ? expected.filename() == name : game_name.starts_with(name)))
+          unavailable = true;
         continue;
       }
       const auto image = Path(candidate);
-      std::error_code error;
-      if (!fs::equivalent(image.parent_path(), directory, error)) {
-        if (error && image.filename() == expected.filename()) unavailable = true;
-        continue;
-      }
-      if (!fs::equivalent(image, expected, error)) {
-        if (error) unavailable = true;
+      if (game) {
+        std::error_code error;
+        if (!fs::equivalent(image.parent_path(), directory, error)) {
+          if (error && image.filename() == expected.filename()) unavailable = true;
+          continue;
+        }
+        if (!fs::equivalent(image, expected, error)) {
+          if (error) unavailable = true;
+          continue;
+        }
+      } else if (image.filename() != game_name) {
         continue;
       }
       try {
@@ -1039,8 +1048,23 @@ Json Launch(const fs::path& root, const Json& request)
     const auto id = request.at("id").get<std::string>(); ValidateId(id);
     const auto entry = Load(root, id, false);
     Isolated(entry.metadata); profile = entry.public_data;
+#if __APPLE__
+    // A launcher may have resolved the explicit app from a profile snapshot.
+    // Only the revision of that profile can authorize this choice.
+    const bool checked_launch = request.at("operation") == "launcher-launch" && request.contains("expectedRevision");
+    if (checked_launch && request.at("expectedRevision") != entry.revision)
+      Fail("stale_revision", "The profile changed. Refresh it before launching.");
+#endif
     const auto game = Path(SelectedGame(root, request, entry.metadata));
     if (game.empty()) Fail("installation_required", "Choose a game installation with --game or save a preferred installation.");
+#if __APPLE__
+    if (checked_launch) {
+      const auto saved = entry.metadata.value("gameDirectory", std::string{});
+      if ((!saved.empty() && Path(saved) != game)
+          || (request.contains("gameDirectory") && Path(request.at("gameDirectory").get<std::string>()) != game))
+        Fail("installation_changed", "The selected game no longer matches the profile. Check its saved location.");
+    }
+#endif
     const auto authorization = request.value("maintenanceAuthorization", std::string{});
     installation = std::make_unique<InstallationLease>(root, game, false, false, authorization);
     InstallationReady(root, game);
@@ -1112,6 +1136,8 @@ Json Launch(const fs::path& root, const Json& request)
     CloseHandle(process.hThread); CloseHandle(process.hProcess);
 #else
     const auto executable = fs::canonical(game / "Star Trek Fleet Command");
+    if (checked_launch && executable != game / "Star Trek Fleet Command")
+      Fail("installation_changed", "The selected game's executable was redirected. Check the installed app.");
     Plain(executable, false);
     if (!request.contains("runtimeLibrary"))
       Fail("runtime_required", "Choose the bundled Mac profile runtime with --runtime PATH.");
@@ -1406,6 +1432,15 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
       Fail("api_version", "The catalog request requires integer apiVersion 1 or 2.");
     const auto api_version = request["apiVersion"].get<int>();
     const auto operation = request.at("operation").get<std::string>();
+    if (request.contains("allGames")) {
+#if __APPLE__
+      if (operation != "launcher-state" || request.at("allGames") != true
+          || request.contains("gameDirectory") || request.contains("installationId"))
+        Fail("invalid_request", "Use allGames=true only for launcher-state without an installation selector.");
+#else
+      Fail("platform_unavailable", "Observing ordinary activity across game installations requires macOS.");
+#endif
+    }
     if (request.contains("browser") || request.contains("browserMode")) {
       if (operation != "launch" && operation != "launcher-launch") Fail("invalid_request", "Browser choices apply only to isolated profile launch.");
       BrowserOptions(request);
@@ -1610,6 +1645,10 @@ static std::string ExecuteCatalogRequestInternal(std::string_view request_utf8)
       std::string ordinary_activity = "ordinary";
       if (request.contains("gameDirectory"))
         ordinary_activity = OrdinaryActivity(root, Path(request.at("gameDirectory").get<std::string>()), sessions);
+#if __APPLE__
+      else if (request.contains("allGames"))
+        ordinary_activity = OrdinaryActivity(root, std::nullopt, sessions);
+#endif
       state["ordinaryActivity"] = ordinary_activity;
       for (auto& profile : state["profiles"]) {
         // Ordinary sessions have no isolated writer receipt. Never report their absence as stopped.

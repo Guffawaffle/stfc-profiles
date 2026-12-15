@@ -169,10 +169,16 @@ int main(int argc, char** argv)
     Check(archived.value("ok", false), "exited browser group left permanent lifecycle exclusion: " + archived.dump());
     // Catalog end-to-end uses only ephemeral CI runner state and its synthetic Keychain.
     if (std::getenv("STFC_PROFILES_TEST_KEYCHAIN_DIRECTORY")) {
-      const auto game = fixture / "game"; fs::create_directory(game);
+      const auto game = fs::canonical(fixture) / "game"; fs::create_directory(game);
       const auto game_executable = game / "Star Trek Fleet Command";
       fs::copy_file(fs::canonical(argv[0]), game_executable);
       detail::CheckMacLoaderEntitlements(game_executable);
+      const auto other_game = fixture / "other game";
+      fs::create_directory(other_game);
+      fs::copy_file(game_executable, other_game / game_executable.filename());
+      const auto all_activity = [] {
+        return Call({{"operation", "launcher-state"}, {"allGames", true}}).at("ordinaryActivity").get<std::string>();
+      };
       const auto activity = [](const fs::path& directory) {
         const auto state = Call({{"operation", "launcher-state"}, {"gameDirectory", directory.string()}});
         Check(state.value("ok", false), state.dump());
@@ -185,7 +191,9 @@ int main(int argc, char** argv)
         }
         throw std::runtime_error("ordinary observation did not reach " + std::string(expected));
       };
-      Check(activity(game) == "stopped", "empty installation reported running");
+      Check(activity(game) == "stopped" && all_activity() == "stopped", "empty installation reported running");
+      Check(Call({{"operation", "launcher-state"}, {"allGames", true}, {"gameDirectory", game.string()}})
+                .at("error").at("code") == "invalid_request", "ambiguous ordinary activity scope accepted");
       std::vector<Json> profiles;
       std::vector<pid_t> children;
       struct Profiles {
@@ -219,18 +227,33 @@ int main(int argc, char** argv)
         const auto id = profiles.back().at("id");
         Json request{{"operation", "launch"}, {"id", id}, {"gameDirectory", game.string()}, {"runtimeLibrary", library.string()}};
         if (!i) {
+          request["operation"] = "launcher-launch";
           request["browser"] = "chrome";
           request["browserMode"] = "isolated";
+          request["expectedRevision"] = profiles.back().at("revision");
+          const auto edited = Call({{"operation", "edit"}, {"id", id}, {"gameDirectory", other_game.string()},
+                                    {"expectedRevision", profiles.back().at("revision")}});
+          Check(edited.value("ok", false), edited.dump());
           void* update = nullptr;
           char* error = nullptr;
           Check(stfc_profiles_acquire_installation_update_lease_v1(nullptr, game.c_str(), &update, &error) == 0
                 && update && !error, "writer-owned update access unavailable");
           struct Update { void* handle; ~Update() { stfc_profiles_release_installation_lease_v1(handle); } } held{update};
+          Check(Call(request).at("error").at("code") == "stale_revision", "stale app choice reached installation access");
+          request["expectedRevision"] = edited.at("revision");
+          Check(Call(request).at("error").at("code") == "stale_revision", "catalog revision authorized profile launch");
+          request["expectedRevision"] = edited.at("profile").at("revision");
+          Check(Call(request).at("error").at("code") == "installation_changed", "wrong game authorized by revision alone");
+          const auto restored = Call({{"operation", "edit"}, {"id", id}, {"gameDirectory", game.string()},
+                                      {"expectedRevision", request.at("expectedRevision")}});
+          Check(restored.value("ok", false), restored.dump());
+          request["expectedRevision"] = restored.at("profile").at("revision");
           Check(!Call(request).value("ok", false), "profile launched during installation update access");
         }
         const auto launched = Call(request);
         if (launched.contains("processId")) children.push_back(launched.at("processId").get<pid_t>());
         Check(launched.value("ok", false) && launched.at("readiness") == "ready", launched.dump());
+        request.erase("expectedRevision"); // First launch can update initialization metadata.
         Check(!Call(request).value("ok", false), "duplicate live profile launched");
         void* update = nullptr;
         char* error = nullptr;
@@ -241,7 +264,7 @@ int main(int argc, char** argv)
         Check(update_refused, "update access admitted beneath a live profile");
       }
       Check(Call({{"operation", "sessions"}}).at("sessions").size() == 2, "independent sessions missing");
-      Check(activity(game) == "stopped", "named sessions counted as ordinary");
+      Check(activity(game) == "stopped" && all_activity() == "stopped", "named sessions counted as ordinary");
       const auto alias = fixture / "Alternate Game Name";
       const auto ordinary_stop = fixture / "ordinary.stop";
       const auto uncertain_stop = fixture / "uncertain.stop";
@@ -258,12 +281,12 @@ int main(int argc, char** argv)
       };
       auto uncertain = spawn(uncertain_stop, "-stfc-profile=invalid");
       wait_activity("unavailable");
+      Check(all_activity() == "unavailable", "an ambiguous profile looked stopped across installations");
       auto ordinary = spawn(ordinary_stop, nullptr);
       wait_activity("running");
-      const auto other_game = fixture / "other game";
-      fs::create_directory(other_game);
-      fs::copy_file(game_executable, other_game / game_executable.filename());
       Check(activity(other_game) == "stopped", "ordinary activity leaked between installations");
+      Check(all_activity() == "running", "the other installation's ordinary game was missed");
+      Check(Call({{"operation", "launcher-state"}}).at("ordinaryActivity") == "ordinary", "implicit state scanned games");
       const auto stop = [](Child& process, const fs::path& signal) {
         std::ofstream(signal) << "stop";
         int status = 0;
@@ -275,6 +298,7 @@ int main(int argc, char** argv)
       wait_activity("unavailable");
       stop(uncertain, uncertain_stop);
       wait_activity("stopped");
+      Check(all_activity() == "stopped", "ordinary activity persisted across installations after exit");
     }
     std::cout << "macOS native launch tests passed\n";
     return 0;

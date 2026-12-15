@@ -48,7 +48,34 @@ try {
     )) {
         Assert-CliError -CliArguments $arguments -ExpectedCode 'invalid_command' -ExpectedMessage $scopeError
     }
-    Write-Host 'CLI browser launch checks passed.'
+    foreach ($arguments in @(
+        @('list', '--all-games'),
+        @('launcher-state', '--all-games', '--game-dir', $fixtureRoot),
+        @('launcher-state', '--all-games', '--installation', 'unused'),
+        @('launcher-state', '--all-games', '--all-games'),
+        @('launch', '--profile', '00000000000000000000000000000000', '--expected-revision', 'stale')
+    )) {
+        Assert-CliError -CliArguments $arguments -ExpectedCode 'invalid_command'
+    }
+    if ($IsMacOS) {
+        $state = & $profileCli --root $fixtureRoot --json launcher-state --all-games | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or -not $state.ok -or $state.ordinaryActivity -notin @('running', 'stopped', 'unavailable')) {
+            throw 'The all-games selector did not request ordinary activity.'
+        }
+        $created = & $profileCli --root $fixtureRoot --json create Synthetic | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or -not $created.ok) { throw 'Could not create a synthetic profile.' }
+        $id = $created.profile.id
+        $edited = & $profileCli --root $fixtureRoot --json edit --profile $id --game $fixtureRoot | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0 -or -not $edited.ok) { throw 'Could not edit the synthetic profile.' }
+        Assert-CliError -CliArguments @('launcher-launch', '--profile', $id, '--game', $fixtureRoot,
+            '--browser', 'edge', '--browser-mode', 'isolated', '--expected-revision', $created.profile.revision) `
+            -ExpectedCode 'stale_revision'
+    } else {
+        Assert-CliError -CliArguments @('launcher-state', '--all-games') -ExpectedCode 'invalid_command'
+        Assert-CliError -CliArguments @('launcher-launch', '--profile', '00000000000000000000000000000000',
+            '--game', $fixtureRoot, '--expected-revision', 'stale') -ExpectedCode 'invalid_command'
+    }
+    Write-Host 'CLI browser and launcher checks passed.'
 } finally {
     # Delete only this generated fixture, after verifying its parent and prefix.
     $resolvedFixture = [IO.Path]::GetFullPath($fixtureRoot)

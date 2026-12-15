@@ -67,6 +67,9 @@ std::filesystem::path DefaultCatalogRoot();
 // id and gameDirectory/installationId, dispatching by catalog kind). State is
 // advisory; launch revalidates identity and lifetime exclusions. Neither call
 // remembers a selection or infers which game account is signed in.
+// macOS launcher-state accepts allGames=true instead of gameDirectory for
+// ordinaryActivity across the user's game copies. macOS launcher-launch can
+// bind the explicit app choice to the selected profile's expectedRevision.
 // launcher-state ensureDefault=true explicitly requests metadata-only Default
 // creation when absent. Admission failures remain issues beside healthy profiles;
 // archived views cannot request creation.

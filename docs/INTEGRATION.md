@@ -43,11 +43,25 @@ creation when Default is absent. If the catalog cannot safely admit that
 identity, the response keeps the healthy profiles and a `default_unavailable`
 issue. It never guesses a new Default identity past damaged metadata.
 
+Without a selector, `ordinaryActivity` remains `ordinary`. Supplying
+`gameDirectory` scopes the check to that installation. On macOS,
+`allGames: true` instead checks the current user's game processes across
+installations because ordinary launches share one login. Omit both
+`gameDirectory` and `installationId` in this mode. Only a matching ready
+session establishes a named launch. An ordinary process yields `running`,
+and unresolved game activity yields `unavailable` if none is confirmed ordinary.
+
 `launcher-launch` requires an explicit `id` and `gameDirectory` or
 `installationId`. It dispatches by catalog kind through the existing ordinary
 or isolated launch owner. It never uses a saved installation preference in place
 of this explicit selection. macOS isolated launch still requires its runtime
-and optional browser inputs; macOS ordinary app preparation remains host-owned.
+and optional browser inputs. A macOS launcher that chose an app from a profile
+snapshot can pass that profile's `revision` as `expectedRevision`. The catalog
+checks it under lock before resolving the explicit installation and returns
+`stale_revision` if it differs. A catalog-wide revision cannot authorize launch.
+This checked launch also requires a canonical game path matching the saved
+directory when one exists. A redirect or mismatch returns `installation_changed`.
+macOS ordinary app preparation remains host-owned.
 Both operations are also CLI commands with the same names.
 
 The optional `stfc-profiles-windows-launcher` native views are built from

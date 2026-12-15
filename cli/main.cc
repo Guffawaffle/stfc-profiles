@@ -38,7 +38,7 @@ struct Arguments {
   std::string operation;
   std::map<std::string,std::string> values;
   std::vector<std::string> positional;
-  bool json=false,archived=false,permanent=false,approve_elevation=false,confirm=false;
+  bool json=false,archived=false,permanent=false,approve_elevation=false,confirm=false,all_games=false;
 };
 Arguments Parse(const std::vector<std::string>& input)
 {
@@ -50,6 +50,13 @@ Arguments Parse(const std::vector<std::string>& input)
     if (argument=="--confirm") { result.confirm=true; continue; }
     if (argument=="--archived") { result.archived=true; continue; }
     if (argument=="--permanent") { result.permanent=true; continue; }
+#if __APPLE__
+    if (argument=="--all-games") {
+      if (result.all_games) throw std::runtime_error("--all-games was specified more than once");
+      result.all_games=true;
+      continue;
+    }
+#endif
     if (argument=="--profile" || argument=="--game" || argument=="--game-dir" || argument=="--root"
         || argument=="--output" || argument=="--expected-revision" || argument=="--expected-version"
         || argument=="--url" || argument=="--ready-fd" || argument=="--user" || argument=="--installation" || argument=="--runtime"
@@ -143,6 +150,10 @@ void Help()
            <<"stfc-profiles edit --profile ID [--game PATH]\n"
            <<"stfc-profiles label --profile ID [--expected-revision REVISION] [--archived]\n"
            <<"stfc-profiles launch --profile ID [--game PATH]\n"
+#if __APPLE__
+           <<"stfc-profiles launcher-state [--game PATH | --all-games] [--json]\n"
+           <<"stfc-profiles launcher-launch --profile ID --game PATH --runtime DYLIB [--expected-revision REVISION]\n"
+#endif
            <<"  macOS: --game is the app's Contents/MacOS directory; --runtime is the bundled dylib.\n"
            <<"  macOS sign-in: --browser chrome|edge [--browser-mode isolated|incognito-test].\n"
            <<"  incognito-test uses the usual shared private browser session; isolation is not claimed.\n"
@@ -329,6 +340,8 @@ int Run(const std::vector<std::string>& input)
   const bool json_output=std::find(input.begin(),input.end(),"--json")!=input.end();
   try {
     auto args=Parse(input);
+    if (args.all_games && (args.operation!="launcher-state" || args.values.contains("--game") || args.values.contains("--installation")))
+      throw std::runtime_error("--all-games applies only to launcher-state without an installation selector");
     if (args.operation.empty() || args.operation=="--help" || args.operation=="help") { Help(); return 0; }
     if (args.operation=="recovery") {
       if (args.positional.size()!=1 || args.archived || args.permanent || args.approve_elevation)
@@ -502,9 +515,17 @@ int Run(const std::vector<std::string>& input)
     if (args.values.contains("--game") && !installation && args.operation!="create" && args.operation!="edit"
         && args.operation!="launch" && args.operation!="launcher-launch" && args.operation!="launcher-state" && args.operation!="shortcut" && args.operation!="register-installation")
       throw std::runtime_error("--game is not accepted for this command");
+    Json request{{"operation",args.operation},{"archived",args.archived}};
+    if (args.all_games) request["allGames"]=true;
     if (args.values.contains("--expected-revision") && args.operation!="rename" && args.operation!="edit" && args.operation!="label"
-        && args.operation!="archive" && args.operation!="restore" && args.operation!="delete")
+        && args.operation!="archive" && args.operation!="restore" && args.operation!="delete") {
+#if __APPLE__
+      if (args.operation!="launcher-launch") throw std::runtime_error("--expected-revision applies only to catalog mutations and launcher-launch");
+      request["expectedRevision"]=Required(args,"--expected-revision");
+#else
       throw std::runtime_error("--expected-revision applies only to catalog mutation commands");
+#endif
+    }
     if (args.values.contains("--expected-version") && args.operation!="update-game")
       throw std::runtime_error("--expected-version applies only to game update");
     if (args.values.contains("--url") || args.values.contains("--ready-fd"))
@@ -514,7 +535,6 @@ int Run(const std::vector<std::string>& input)
       throw std::runtime_error("--installation is not accepted for this command");
     if (args.operation=="edit" && !args.values.contains("--game") && !args.values.contains("--installation"))
       throw std::runtime_error("edit requires --game PATH; use rename to change the display name");
-    Json request{{"operation",args.operation},{"archived",args.archived}};
     if (args.values.contains("--runtime")) {
 #if __APPLE__
       if (args.operation!="launch" && args.operation!="launcher-launch") throw std::runtime_error("--runtime applies only to macOS profile launch");
