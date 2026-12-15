@@ -697,6 +697,26 @@ void InterruptedCatalogRecovery()
   repaired=repair(inspect(importedName),"complete-creation");Check(repaired.value("ok",false),repaired.dump());
   Check(f.Find(importedId).at("preferencesInitialized").get<bool>(),"Completed import reset initialization");f.created_ids.push_back(importedId);
 }
+#if __APPLE__
+void LauncherKeepsSavedGamePath()
+{
+  Fixture f;
+  const auto app = fs::canonical(f.root) / "Chosen.app", other = app.parent_path() / "Other.app";
+  const auto game = app / "Contents/MacOS";
+  fs::create_directories(game);
+  const auto created = f.Call({{"operation", "create"}, {"name", "Test"}, {"gameDirectory", game.string()}});
+  Check(created.value("ok", false), created.dump());
+  const auto& profile = created.at("profile");
+  f.created_ids.push_back(profile.at("id").get<std::string>());
+  fs::rename(app, other);
+  fs::create_directory_symlink(other, app);
+  const auto state = f.Call({{"apiVersion", 2}, {"operation", "launcher-state"}});
+  Check(state.value("ok", false) && state.at("profiles").size() == 1, state.dump());
+  const auto& row = state.at("profiles").at(0);
+  Check(row.at("gameDirectory") == game.string() && row.at("revision") == profile.at("revision"),
+        "launcher-state followed the replacement symlink instead of returning the saved app path");
+}
+#endif
 void FinderMetadataPreservesCatalogIdentity()
 {
   Fixture f;const auto profile=f.Create("Synthetic profile");const auto id=profile.at("id").get<std::string>();
@@ -887,6 +907,8 @@ int main(int argc,char** argv)
     BrowserChoicesAreExplicitAndClosed();BrowserCatalogOptionsFailBeforeStorage();
 #if _WIN32
     DefaultIsTypedMetadataOnly();NativeApiProjectsTypedDefault();InstallationRegistrationsBindPhysicalDirectories();OrdinaryLaunchDoesNotRequestIsolation();
+#elif __APPLE__
+    LauncherKeepsSavedGamePath();
 #endif
     IdentityRevisionAndConflict();IncompleteEntriesAreVisibleFailures();InterruptedCatalogRecovery();FinderMetadataPreservesCatalogIdentity();
     FinderMetadataDoesNotHideUnknownEntries();LifecycleRequiresBothWriterAndBrowserInactivity();CrossProcessExclusionAndIdentity();

@@ -327,12 +327,15 @@ std::string Name(std::string value)
   (void)Json(value).dump();
   return value;
 }
-std::string Game(std::string value)
+fs::path GamePath(const std::string& value)
 {
-  if (value.empty()) return value;
   const auto path = Path(value);
-  if (!path.is_absolute()) Fail("invalid_installation", "Choose an absolute game installation path.");
-  return Utf8(fs::weakly_canonical(path));
+  if (!path.empty() && !path.is_absolute()) Fail("invalid_installation", "Choose an absolute game installation path.");
+  return path;
+}
+std::string Game(const std::string& value)
+{
+  return value.empty() ? value : Utf8(fs::weakly_canonical(GamePath(value)));
 }
 std::string OwnerUserId()
 {
@@ -531,7 +534,13 @@ Entry Load(const fs::path& root, std::string_view id, bool archived, bool inspec
   Name(metadata["name"].get<std::string>());
   if (metadata.contains("gameDirectory") && !metadata["gameDirectory"].is_string())
     Fail("invalid_metadata", "Preferred installation metadata must be a path string.");
+#if __APPLE__
+  // The path was resolved when saved. Resolving it again would silently
+  // substitute a different app if the original were replaced with a symlink.
+  const auto game = Utf8(GamePath(metadata.value("gameDirectory", std::string{})));
+#else
   const auto game = Game(metadata.value("gameDirectory", std::string{}));
+#endif
   if (metadata.contains("preferredInstallationId") && !metadata["preferredInstallationId"].is_string())
     Fail("invalid_metadata", "Preferred installation identity must be a string.");
   const auto preferred = metadata.value("preferredInstallationId",std::string{});

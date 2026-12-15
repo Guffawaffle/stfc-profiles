@@ -56,6 +56,10 @@ and `configurationScope`. Default adds `ownerUserId` and omits `configPath`,
 `logPath` and `preferencesInitialized`. Isolated profiles retain those owned paths
 and lifecycle fields. A saved registration also projects `installationState`.
 
+On macOS the catalog resolves the game directory when saving it. Reads return
+that saved path even if the selected app is later replaced by a symlink.
+This lets the launcher reject a redirected app before requesting a launch.
+
 `launch-ordinary` takes a Default ID and an explicit or preferred installation.
 It starts only `prime.exe`, omitting `-stfc-profile`, isolated log arguments and
 the runtime capability probe. It returns PID, process-start identity, executable
