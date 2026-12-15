@@ -14,6 +14,10 @@ namespace stfc::profiles {
 struct WindowsMaintenancePanelChoice {
   std::string key, label, notes, action_label, confirmation;
   bool selected = false;
+  // Only published versions with actual notes offer the reader. Keep any
+  // selection-specific guidance visible beside the action, including backups.
+  bool published = true;
+  std::string hint{};
 };
 struct WindowsMaintenancePanelSnapshot {
   std::string installed, details, backup_key, backup_confirmation;
@@ -21,6 +25,10 @@ struct WindowsMaintenancePanelSnapshot {
   // A fixed secondary action remains reachable even without online choices.
   // Keys are opaque; the producer re-inspects any authority and owns consent.
   std::string secondary_action_label, secondary_action_key, secondary_action_confirmation;
+  // Short, actionable text for the main page. Older producers can supply
+  // details alone. The reader always retains the full inspection result.
+  std::string summary{};
+  bool warning = false;
 };
 struct WindowsMaintenancePanelRequest {
   bool include_prereleases = false;

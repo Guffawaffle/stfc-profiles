@@ -701,35 +701,39 @@ namespace {
 void MaintenancePanelWorkAreaMatrix() {
   using namespace stfc::profiles::windows_ui;
   for (const auto size : {ClientSize{440, 252}, ClientSize{440, 288}, ClientSize{500, 300},
-                          ClientSize{620, 530}, ClientSize{886, 576}}) {
+                          ClientSize{560, 379}, ClientSize{560, 380}, ClientSize{620, 530},
+                          ClientSize{660, 500}, ClientSize{886, 576}}) {
     const MaintenancePanelLayout layout(size);
     for (const auto dpi : {96, 120, 144, 168, 192}) {
-      const auto visible = [&](Box box) {
-        Require(box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 &&
-                    MulDiv(box.x, dpi, 96) + MulDiv(box.width, dpi, 96) <= MulDiv(size.width, dpi, 96) &&
-                    MulDiv(box.y, dpi, 96) + MulDiv(box.height, dpi, 96) <= MulDiv(size.height, dpi, 96),
-                "maintenance compact layout clips or inverts a permanent control");
+      const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
+      const auto visible = [&](Box box) -> RECT {
+        const RECT rect{px(box.x), px(box.y), px(box.x) + px(box.width), px(box.y) + px(box.height)};
+        Require(!IsRectEmpty(&rect) && rect.left >= 0 && rect.top >= 0 &&
+                    rect.right <= px(size.width) && rect.bottom <= px(size.height),
+                "maintenance layout clips or inverts a control");
+        return rect;
       };
-      for (const auto box : {layout.installed, layout.notes_heading, layout.notes, layout.status_heading, layout.status,
-                             layout.progress, layout.refresh,
-                             layout.restore, layout.close, layout.install, layout.installation})
-        visible(box);
+      const auto page = [&](const auto& boxes) {
+        for (auto first = boxes.begin(); first != boxes.end(); ++first) {
+          const auto a = visible(*first);
+          for (auto second = first + 1; second != boxes.end(); ++second) {
+            const auto b = visible(*second);
+            RECT overlap{};
+            Require(!IntersectRect(&overlap, &a, &b), "maintenance page controls overlap at this DPI");
+          }
+        }
+      };
       auto closed_choice = layout.choices;
       closed_choice.height = layout.dense ? 26 : 36;
-      visible(closed_choice);
-      for (const auto box : layout.cards)
-        visible(box);
+      page(std::array{layout.installed, closed_choice, layout.prereleases, layout.refresh, layout.notes,
+                      layout.details, layout.hint, layout.status, layout.progress, layout.restore,
+                      layout.close, layout.install, layout.installation});
+      page(std::array{layout.reader_title, layout.reader, layout.back, layout.installation});
+      visible(layout.reader_card);
+      visible(layout.picker_card);
     }
-    Require(layout.refresh.x + layout.refresh.width <= layout.restore.x &&
-                layout.restore.x + layout.restore.width <= layout.close.x &&
-                layout.close.x + layout.close.width <= layout.install.x &&
-                layout.status.y + layout.status.height <= layout.progress.y &&
-                layout.notes_heading.y + layout.notes_heading.height <= layout.notes.y &&
-                layout.notes.y + layout.notes.height <= layout.status_heading.y &&
-                layout.status_heading.y + layout.status_heading.height <= layout.status.y &&
-                layout.notes.height >= 16 && layout.status.height >= 16 &&
-                layout.install.y + layout.install.height <= layout.installation.y,
-            "maintenance fixed notes, actions or footer overlap");
+    Require(layout.reader.height >= 100 && layout.status.height >= 16,
+            "maintenance reader or status lost its usable text area");
   }
   std::cout << "Maintenance work-area matrix passed: 440x252 through 886x576 at 100/125/150/175/200 percent\n";
 }
@@ -837,9 +841,11 @@ struct ProducerFixture {
         inspection_waiting = false;
       }
       if (fail)
-        throw std::runtime_error(LongError());
+        throw std::runtime_error(LongError() + LongError() + "End of inspection failure");
       WindowsMaintenancePanelSnapshot snapshot;
       snapshot.installed = "Installed fixture payload";
+      snapshot.summary = offline ? "Offline. Refresh to retry." : "Choose a version to install.";
+      snapshot.warning = offline;
       snapshot.details = offline ? "Release discovery unavailable; installed state and backup remain available."
                                  : "Verified fixture inspection";
       snapshot.backup_key = "opaque-backup";
@@ -851,13 +857,21 @@ struct ProducerFixture {
           snapshot.secondary_action_confirmation = "Repair the fixture shortcuts?";
       }
       if (!offline) {
-        snapshot.choices.push_back({"recent-key", "Recent fixture", "Recent release notes\r\n" + LongError(), "Install recent",
-                                    "Install the recent fixture?", false});
+        snapshot.choices.push_back({"recent-key", "Recent fixture",
+                                    "Recent release notes\r\n" + LongError() + LongError() + "End of recent notes",
+                                    "Install recent", "Install the recent fixture?", false});
         snapshot.choices.push_back({"recommended-key", "Recommended fixture", "Recommended release notes",
                                     "Install recommended", "Install the recommended fixture?", recommended});
         if (request.include_prereleases)
           snapshot.choices.push_back({"prerelease-key", "Prerelease fixture", "Prerelease release notes",
-                                      "Install prerelease", "Install the prerelease fixture?", false});
+                                      "Install prerelease", "Install the prerelease fixture?", false, true,
+                                      "Check prerelease compatibility.\r\nUse only with a supported launcher."});
+        if (secondary_available) {
+          snapshot.choices.push_back({"missing-key", "Version without notes", "", "Install version",
+                                      "Install this version?"});
+          snapshot.choices.push_back({"backup-key", "Local backup", "Backup metadata", "Restore selected",
+                                      "Restore the selected backup?", false, false, "Local backup only."});
+        }
       }
       return snapshot;
     };
@@ -898,11 +912,84 @@ void PanelSelect(HWND panel, int index) {
 void CloseFixture(HWND window, ProducerFixture& producer) {
   producer.release = true;
   producer.release_inspection = true;
-  for (const auto* title : {L"Confirm installation", L"Restore backup"})
+  for (const auto* title : {L"Confirm installation", L"Restore backup", L"Confirm action"})
     if (const auto dialog = NamedFixtureWindow(L"#32770", title))
       PostMessageW(dialog, WM_COMMAND, IDCANCEL, 0);
   if (window && IsWindow(window))
     PostMessageW(window, WM_CLOSE, 0, 0);
+}
+void CheckPanelReader(HWND window, HWND panel, ProducerFixture& producer, const Geometry& geometry, int trigger,
+                      std::initializer_list<std::wstring_view> expected, bool scroll = false) {
+  const auto opener = GetDlgItem(panel, trigger), reader = GetDlgItem(panel, 514), back = GetDlgItem(panel, 515);
+  const auto calls = [&] {
+    return std::array{producer.inspections.load(), producer.installations.load(), producer.restorations.load(),
+                      producer.secondary_calls.load(), admissions.load(), launches.load()};
+  };
+  const auto before = calls();
+  const auto index = SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0);
+  const auto label = Text(GetDlgItem(panel, 503)), status = Text(GetDlgItem(panel, 505));
+  Require(IsWindowVisible(opener) && IsWindowEnabled(opener), "maintenance reader is unavailable");
+  Focus(opener);
+  PostMessageW(opener, WM_KEYDOWN, VK_RETURN, 0);
+  Wait([&] { return IsWindowVisible(reader) && Focused() == reader; }, "reader did not take keyboard focus");
+  if (window != panel)
+    Wait([&] { return !IsWindowEnabled(GetDlgItem(window, 113)) && !IsWindowEnabled(GetDlgItem(window, 114)); },
+         "reading left launcher navigation active");
+  Flushed(panel);
+  const auto title = Text(GetDlgItem(panel, 513)), text = Text(reader);
+  Require(IsWindowVisible(GetDlgItem(panel, 513)) && IsWindowVisible(back) && Text(back) == L"Back to Mod" &&
+              (trigger == 504 ? title.starts_with(L"Release notes") && !label.empty() && title.ends_with(label)
+                              : title == L"Installation details"),
+          "maintenance reader lost its context or Back action");
+  for (const auto part : expected)
+    Require(text.find(part) != std::wstring::npos, "reader omitted selected notes or full installation diagnostics");
+  for (const int id : {502, 503, 504, 505, 506, 507, 508, 509, 510, 511, 512, 516})
+    Require(!IsWindowVisible(GetDlgItem(panel, id)), "reader left a main-page control visible");
+  FitsCurrentWorkArea(panel, {501, 513, 514, 515});
+  PanelUnshifted(window, geometry);
+  const auto style = GetWindowLongPtrW(reader, GWL_STYLE);
+  Require((style & ES_MULTILINE) && (style & ES_READONLY) && (style & WS_TABSTOP) &&
+              SendMessageW(reader, EM_GETFIRSTVISIBLELINE, 0, 0) == 0,
+          "reader does not start at the top of a read-only scrollable text field");
+  if (scroll) {
+    Require((style & WS_VSCROLL) != 0, "long reader content has no scrollbar");
+    if (trigger == 504)
+      Capture(window, L"STFC_UI_FIXTURE_READER_CAPTURE");
+    ScrollableDiagnostic(reader);
+  }
+  SendMessageW(reader, EM_SETSEL, 0, -1);
+  DWORD start = 0, end = 0;
+  SendMessageW(reader, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+  Require(start == 0 && end == text.size(), "reader did not allow selecting the full text for copying");
+
+  // Tab must reach Back after the queued Enter and stale commands have been processed.
+  PostMessageW(reader, WM_KEYDOWN, VK_RETURN, 0);
+  PostMessageW(GetDlgItem(panel, 507), WM_KEYDOWN, VK_RETURN, 0);
+  for (const int id : {507, 509, 506, 508})
+    PostMessageW(panel, WM_COMMAND, id, 0);
+  if (window != panel) {
+    PostMessageW(window, WM_COMMAND, 113, 0);
+    PostMessageW(window, WM_COMMAND, 103, 0);
+  }
+  PostMessageW(reader, WM_KEYDOWN, VK_TAB, 0);
+  Wait([&] { return Focused() == back; }, "a hidden action intercepted reader keyboard navigation");
+  Require(IsWindowVisible(reader) && calls() == before, "a hidden action ran while reading");
+  if (trigger == 504)
+    PostMessageW(back, WM_KEYDOWN, VK_RETURN, 0);
+  else {
+    Focus(reader);
+    PostMessageW(reader, WM_KEYDOWN, VK_ESCAPE, 0);
+  }
+  Wait([&] { return !IsWindowVisible(reader) && Focused() == opener; }, "Back did not restore focus to its opener");
+  if (window != panel)
+    Wait([&] { return IsWindowEnabled(GetDlgItem(window, 113)) && IsWindowEnabled(GetDlgItem(window, 114)); },
+         "Back left launcher navigation locked");
+  Flushed(panel);
+  Require(!IsWindowVisible(back) && !IsWindowVisible(GetDlgItem(panel, 513)) &&
+              SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == index && Text(GetDlgItem(panel, 503)) == label &&
+              Text(GetDlgItem(panel, 505)) == status && calls() == before,
+          "leaving the reader changed the version, status or producer state");
+  PanelUnshifted(window, geometry);
 }
 void PrereleaseFilter(HWND window, HWND panel, ProducerFixture& producer, const Geometry& geometry) {
   const auto filter = GetDlgItem(panel, 511);
@@ -917,14 +1004,17 @@ void PrereleaseFilter(HWND window, HWND panel, ProducerFixture& producer, const 
     Wait([&] { return producer.inspection_waiting.load(); }, "filter did not start a read-only inspection");
     Require(producer.observed_prereleases == include && !IsWindowEnabled(filter)
                 && SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0
+                && !IsWindowEnabled(GetDlgItem(panel, 504)) && !IsWindowEnabled(GetDlgItem(panel, 512))
                 && !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 509)),
             "filter change retained stale release choices or failed to freeze its inspection request");
     const auto inspections = producer.inspections.load();
     SendMessageW(filter, BM_SETCHECK, include ? BST_UNCHECKED : BST_CHECKED, 0);
     SendMessageW(panel, WM_COMMAND, MAKEWPARAM(511, BN_CLICKED), reinterpret_cast<LPARAM>(filter));
     SendMessageW(panel, WM_COMMAND, 507, 0);
+    SendMessageW(panel, WM_COMMAND, 512, 0);
     Require(SendMessageW(filter, BM_GETCHECK, 0, 0) == (include ? BST_CHECKED : BST_UNCHECKED)
-                && producer.inspections == inspections && producer.installations == 0 && producer.restorations == 0,
+                && producer.inspections == inspections && producer.installations == 0 && producer.restorations == 0
+                && !IsWindowVisible(GetDlgItem(panel, 514)),
             "busy filter admitted another request, stale install, or changed its visible selection");
     PanelUnshifted(window, geometry);
     producer.hold_inspection = false;
@@ -936,17 +1026,23 @@ void PrereleaseFilter(HWND window, HWND panel, ProducerFixture& producer, const 
   Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 3,
           "explicit prerelease request did not populate the producer's additional choice");
   PanelSelect(panel, 2);
-  Require(Text(GetDlgItem(panel, 504)) == L"Prerelease release notes", "prerelease row was not selectable");
+  Require(Text(GetDlgItem(panel, 516)).starts_with(L"Check prerelease compatibility."), "prerelease warning was hidden");
+  CheckPanelReader(window, panel, producer, geometry, 512,
+                   {L"Prerelease fixture", L"Check prerelease compatibility.", L"Use only with a supported launcher."});
+  CheckPanelReader(window, panel, producer, geometry, 504, {L"Prerelease release notes"});
   Capture(window, L"STFC_UI_FIXTURE_PANEL_CAPTURE");
   toggle_held(false);
   Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 2
-              && Text(GetDlgItem(panel, 504)) == L"Recommended release notes",
+              && SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == 1
+              && !Text(GetDlgItem(panel, 516)).starts_with(L"Check prerelease compatibility."),
           "turning prereleases off retained the old prerelease selection");
+  CheckPanelReader(window, panel, producer, geometry, 504, {L"Recommended release notes"});
   producer.fail = true;
   SendMessageW(filter, BM_CLICK, 0, 0);
   PanelReady(panel);
   Require(SendMessageW(filter, BM_GETCHECK, 0, 0) == BST_CHECKED && producer.observed_prereleases
               && SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0
+              && !IsWindowEnabled(GetDlgItem(panel, 504))
               && !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 509)),
           "failed filtered inspection restored stale release or backup choices");
   PanelUnshifted(window, geometry);
@@ -1015,10 +1111,17 @@ void PanelCase(std::string_view mode) {
                   "duplicate repair opening created a competing panel or reran a producer");
         }
         const auto geometry = Bounds(window);
-        FitsCurrentWorkArea(panel, {501, 502, 503, 504, 505, 506, 507, 508, 509, 512, 513});
-        Require(Text(GetDlgItem(panel, 512)) == L"Release notes & details" &&
-                    Text(GetDlgItem(panel, 513)) == L"Installation status",
-                "maintenance scroll areas have no permanent section labels");
+        FitsCurrentWorkArea(panel, {501, 502, 503, 504, 505, 506, 507, 508, 509, 512, 516});
+        Require(Text(GetDlgItem(panel, 504)) == L"Release notes" &&
+                    Text(GetDlgItem(panel, 512)) == L"Installation details" &&
+                    !IsWindowVisible(GetDlgItem(panel, 514)) && !IsWindowVisible(GetDlgItem(panel, 515)) &&
+                    Text(GetDlgItem(panel, 505)) == (producer.offline ? L"Offline. Refresh to retry."
+                                                                     : L"Choose a version to install."),
+                "main Mod page did not separate reading actions from the inline summary");
+        for (const int id : {504, 505, 512, 516})
+          Require(IsWindowVisible(GetDlgItem(panel, id)) &&
+                      !(GetWindowLongPtrW(GetDlgItem(panel, id), GWL_STYLE) & (WS_VSCROLL | WS_HSCROLL)),
+                  "main Mod page hid a reading action or retained permanent text scrollbars");
         if (prereleases) {
           PrereleaseFilter(window, panel, producer, geometry);
           Require(admissions == 0 && launches == 0, "prerelease inspection launched a profile");
@@ -1029,17 +1132,15 @@ void PanelCase(std::string_view mode) {
                 "producer without prerelease capability exposed the filter or received an opt-in");
         Require(Text(GetDlgItem(panel, 502)).find(L"Installed fixture payload") != std::wstring::npos,
                 "maintenance inspection discarded the installed state");
-        const auto notes_style = GetWindowLongPtrW(GetDlgItem(panel, 504), GWL_STYLE);
-        const auto status_style = GetWindowLongPtrW(GetDlgItem(panel, 505), GWL_STYLE);
-        Require((notes_style & ES_READONLY) && (notes_style & WS_VSCROLL) &&
-                    (status_style & ES_READONLY) && (status_style & WS_VSCROLL),
-                "maintenance notes/status cannot retain scrollable diagnostics");
         if (mode == "controls")
           Capture(window, L"STFC_UI_FIXTURE_PANEL_CAPTURE");
         if (mode == "offline") {
           Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0 &&
+                      !IsWindowEnabled(GetDlgItem(panel, 504)) &&
                       !IsWindowEnabled(GetDlgItem(panel, 507)) && IsWindowEnabled(GetDlgItem(panel, 509)),
                   "offline release discovery removed backup repair or admitted an empty choice");
+          CheckPanelReader(window, panel, producer, geometry, 512,
+                           {L"Installed fixture payload", L"Release discovery unavailable"});
           PostMessageW(panel, WM_COMMAND, 509, 0);
           Confirmation(L"Restore backup", true);
           Wait([&] { return producer.restorations == 1; });
@@ -1048,8 +1149,8 @@ void PanelCase(std::string_view mode) {
           PostMessageW(panel, WM_COMMAND, 506, 0);
           Wait([&] { return Text(GetDlgItem(panel, 505)).find(L"Long picker diagnostic") != std::wstring::npos; });
           PanelReady(panel);
-          Require(Text(GetDlgItem(panel, 505)).size() > 1000, "maintenance callback failure lost its diagnostic");
-          ScrollableDiagnostic(GetDlgItem(panel, 505));
+          CheckPanelReader(window, panel, producer, geometry, 512,
+                           {L"Long picker diagnostic", L"\u661f", L"End of inspection failure"}, true);
           Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 0 &&
                       !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 509)),
                   "producer failure advertised stale installation choices or backup authority");
@@ -1061,14 +1162,13 @@ void PanelCase(std::string_view mode) {
           PanelUnshifted(window, geometry);
         } else {
           Require(SendDlgItemMessageW(panel, 503, CB_GETCOUNT, 0, 0) == 2 &&
-                      SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == 1 &&
-                      Text(GetDlgItem(panel, 504)).find(L"Recommended release notes") != std::wstring::npos,
-                  "maintenance did not honor the producer-selected choice and notes");
+                      SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == 1,
+                  "maintenance did not honor the producer-selected choice");
+          CheckPanelReader(window, panel, producer, geometry, 504, {L"Recommended release notes"});
           PanelSelect(panel, 0);
-          Require(Text(GetDlgItem(panel, 504)).find(L"Recent release notes") != std::wstring::npos,
-                  "maintenance choice did not update its notes");
-          ScrollableDiagnostic(GetDlgItem(panel, 504));
-          PanelUnshifted(window, geometry);
+          CheckPanelReader(window, panel, producer, geometry, 504,
+                           {L"Recent release notes", L"\u661f", L"End of recent notes"}, true);
+          CheckPanelReader(window, panel, producer, geometry, 512, {L"Verified fixture inspection"});
           if (!standalone) {
             PostMessageW(window, WM_COMMAND, 103, 0);
             Flushed(window);
@@ -1088,6 +1188,10 @@ void PanelCase(std::string_view mode) {
             Wait([&] { return !IsWindowEnabled(GetDlgItem(window, 113)) && !IsWindowEnabled(GetDlgItem(window, 114)); });
             Require(!IsWindowEnabled(GetDlgItem(window, 113)) && !IsWindowEnabled(GetDlgItem(window, 114)),
                     "busy producer left cross-tab navigation enabled");
+            Require(!IsWindowEnabled(GetDlgItem(panel, 504)) && !IsWindowEnabled(GetDlgItem(panel, 512)),
+                    "busy producer left stale notes or details enabled");
+            SendMessageW(panel, WM_COMMAND, 504, 0);
+            Require(!IsWindowVisible(GetDlgItem(panel, 514)), "busy operation admitted stale release notes");
             SendMessageW(window, WM_COMMAND, 113, 0);
             PostMessageW(window, WM_COMMAND, 103, 0);
             PostMessageW(GetDlgItem(panel, 507), WM_KEYDOWN, VK_RETURN, 0);
@@ -1584,7 +1688,7 @@ void ConsolidatedCase() {
       Require(requests == 0 && admissions == 0 && launches == 0,
               "initial Mod opened profile discovery or launch admission");
       Require(SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == CB_ERR &&
-                  !IsWindowEnabled(GetDlgItem(panel, 507)),
+                  !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 504)),
               "unrecommended version was implicitly selected");
       SendMessageW(panel, WM_COMMAND, 507, 0);
       Require(producer.installations == 0, "empty version selection reached the installation producer");
@@ -1603,6 +1707,18 @@ void ConsolidatedCase() {
       WindowsMaintenancePresentation other(other_game.path, "launcher", "repair");
       Require(!other.Existing(), "another physical installation reused this launcher's gate");
       PanelUnshifted(window, geometry);
+
+      PanelSelect(panel, 2);
+      SendMessageW(panel, WM_COMMAND, 504, 0);
+      Require(!IsWindowEnabled(GetDlgItem(panel, 504)) && !IsWindowVisible(GetDlgItem(panel, 514)) &&
+                  IsWindowEnabled(GetDlgItem(panel, 507)) &&
+                  Text(GetDlgItem(panel, 516)).find(L"unavailable") != std::wstring::npos,
+              "version without notes hid the installation action or advertised a reader");
+      PanelSelect(panel, 3);
+      SendMessageW(panel, WM_COMMAND, 504, 0);
+      Require(!IsWindowEnabled(GetDlgItem(panel, 504)) && !IsWindowVisible(GetDlgItem(panel, 514)) &&
+                  IsWindowEnabled(GetDlgItem(panel, 507)) && Text(GetDlgItem(panel, 516)) == L"Local backup only.",
+              "local backup masqueraded as a published version with release notes");
 
       PostMessageW(panel, WM_COMMAND, 509, 0);
       Confirmation(L"Confirm action", false);
@@ -1627,6 +1743,8 @@ void ConsolidatedCase() {
                   IsWindowEnabled(GetDlgItem(panel, 509)) && Text(GetDlgItem(panel, 509)) == L"Reopen games" &&
                   Text(GetDlgItem(panel, 505)).starts_with(L"Fixture install completed; some games need reopening."),
               "operation exception or offline history hid the freshly inspected recovery action");
+      CheckPanelReader(window, panel, producer, geometry, 512,
+                       {L"some games need reopening.", L"Release discovery unavailable"});
       PostMessageW(panel, WM_COMMAND, 509, 0);
       Wait([&] { return producer.secondary_calls == 2; });
       PanelReady(panel);

@@ -142,44 +142,48 @@ struct MaintenanceLayout {
 struct MaintenancePanelLayout {
   int width, height, footer;
   bool compact, dense;
-  Box installed, choices, notes_heading, notes, status_heading, status, progress, refresh, restore, close, install,
+  Box installed, choices, prereleases, notes, hint, status, progress, refresh, details, restore, close, install,
       installation;
-  std::array<Box, 2> cards;
+  Box picker_card, reader_card, back, reader_title, reader;
   explicit MaintenancePanelLayout(ClientSize available)
       : width(available.width), height(available.height), footer(height - (height < 340 ? 56 : 74)),
-        compact(width < 660 || height < 500), dense(height < 340 || width < 560) {
+        compact(width < 660 || height < 500), dense(height < 380 || width < 560) {
     if (width < 440 || height < 252)
       throw std::runtime_error("The maintenance panel needs a larger display work area at this scale.");
-    const int start = dense ? 60 : compact ? 68 : 116;
-    const int field = dense ? 26 : 36;
-    const int notes_top = start + 24 + field + (dense ? 6 : 12);
+    const int start = dense ? 60 : compact ? 72 : 116;
+    const int field = dense ? 26 : 36, gap = dense ? 8 : 12;
     const int rail = footer - (dense ? 6 : 10);
-    const int content_height = rail - notes_top - (dense ? 8 : 16);
-    const int notes_height = std::max(dense ? 34 : 40, content_height * 45 / 100);
-    const int heading_height = dense ? 16 : 20;
-    const int heading_gap = dense ? 2 : 4;
-    installed = {24, start, width - 48, dense ? 16 : 20};
-    choices = {24, start + 24, width - 48, 250};
-    notes_heading = {24, notes_top, width - 48, heading_height};
-    notes = {24, notes_top + heading_height + heading_gap, width - 48,
-             notes_height - heading_height - heading_gap};
-    const int status_top = notes_top + notes_height + (dense ? 4 : 12);
-    status_heading = {24, status_top, width - 48, heading_height};
-    status = {24, status_top + heading_height + heading_gap, width - 48,
-              rail - status_top - heading_height - heading_gap};
+    const int picker_y = start + (dense ? 20 : 28);
+    const int links_y = picker_y + field + (dense ? 4 : 12);
+    const int links_height = dense ? 24 : 34;
+    installed = {24, start, width - 48 - (dense ? 182 : 0), dense ? 16 : 20};
+    refresh = {width - 24 - (dense ? 84 : 104), picker_y, dense ? 84 : 104, field};
+    choices = {24, picker_y, refresh.x - gap - 24, 250};
+    // On small displays move the filter up beside the installed version,
+    // leaving space for both reading actions above the status.
+    prereleases = dense ? Box{width - 198, start, 174, 18} : Box{24, links_y, 174, links_height};
+    notes = {width - 168, links_y, 144, links_height};
+    const int status_top = links_y + links_height + (dense ? 6 : 18);
+    hint = {24, status_top + (dense ? 2 : 12), width - 48,
+            dense ? (height < 288 ? 15 : 30) : (height < 440 ? 22 : 42)};
+    const int message_y = hint.y + hint.height + (dense ? 1 : 6);
+    status = {24, message_y, width - 48, rail - message_y - (dense ? 2 : 8)};
     progress = {24, rail, width - 48, dense ? 3 : 4};
-    const int gap = dense ? 8 : 12;
-    const int refresh_width = dense ? 64 : 88, restore_width = dense ? 84 : 144;
-    const int close_width = dense ? 64 : 80;
-    const int row = footer + (dense ? 6 : 10), button_height = dense ? 26 : 40;
-    refresh = {24, row, refresh_width, button_height};
-    restore = {refresh.x + refresh.width + gap, row, restore_width, button_height};
-    install = {restore.x + restore.width + gap + close_width + gap, row,
-               width - 24 - (restore.x + restore.width + gap + close_width + gap), button_height};
-    close = {restore.x + restore.width + gap, row, close_width, button_height};
+    const int row = footer + (dense ? 4 : 8), button_height = dense ? 26 : 40;
+    details = dense ? Box{24, links_y, 160, links_height} : Box{24, row, 150, button_height};
+    restore = {dense ? 24 : details.x + details.width + gap, row, dense ? 116 : 128, button_height};
+    close = {restore.x + restore.width + gap, row, dense ? 70 : 76, button_height};
+    const int action_x = close.x + close.width + gap;
+    install = {action_x, row, width - 24 - action_x, button_height};
     installation = InstallationFooter(width, height);
-    cards = {Box{16, start - 6, width - 32, notes.y + notes.height - start + (dense ? 8 : 12)},
-             Box{16, status_heading.y - 2, width - 32, rail - status_heading.y + 4}};
+    picker_card = {16, start - 6, width - 32, links_y + links_height - start + (dense ? 8 : 14)};
+
+    // Both readers replace the page in place, keeping the copyable game path.
+    reader_card = {16, 56, width - 32, height - 96};
+    back = {24, 64, 128, dense ? 26 : 34};
+    reader_title = {back.x + back.width + gap, back.y, width - 24 - back.x - back.width - gap, back.height};
+    const int text_y = back.y + back.height + gap;
+    reader = {24, text_y, width - 48, reader_card.y + reader_card.height - text_y - 8};
   }
 };
 } // namespace stfc::profiles::windows_ui

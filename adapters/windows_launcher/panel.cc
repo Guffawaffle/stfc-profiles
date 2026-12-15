@@ -13,6 +13,7 @@ namespace windows_ui {
 namespace {
 constexpr UINT panel_completed = WM_APP + 71;
 enum Control {
+  browse = 0,
   installation = 501,
   installed,
   choices,
@@ -24,8 +25,11 @@ enum Control {
   restore,
   progress,
   prereleases,
-  notes_heading,
-  status_heading
+  details,
+  reader_title,
+  reader,
+  back,
+  hint
 };
 std::wstring PanelWide(std::string_view text) {
   if (text.empty())
@@ -54,6 +58,7 @@ struct MaintenancePanel::Impl {
   std::atomic_bool cancelled = false;
   bool busy = false, external_busy = false, confirming = false, close_requested = false, initialized = false;
   bool pending_valid = false, result_error = false;
+  Control reading = browse;
   std::function<void()> changed, close_host;
   WindowsMaintenancePresentation *presentation = nullptr;
   MaintenancePanelLayout layout{ClientSize{620, 566}};
@@ -72,7 +77,6 @@ struct MaintenancePanel::Impl {
   void Status(const std::string &text, bool error = false) {
     SetDlgItemTextW(window, status, PanelWide(text).c_str());
     theme.Error(GetDlgItem(window, status), error);
-    ShowScrollBar(GetDlgItem(window, status), SB_VERT, TRUE);
   }
   const WindowsMaintenancePanelChoice *Choice() const {
     const auto at = SendDlgItemMessageW(window, choices, CB_GETCURSEL, 0, 0);
@@ -82,14 +86,21 @@ struct MaintenancePanel::Impl {
     return bool(options.secondary_action) && !snapshot.secondary_action_key.empty() &&
            !snapshot.secondary_action_label.empty();
   }
+  static bool HasNotes(const WindowsMaintenancePanelChoice *choice) {
+    return choice && choice->published && choice->notes.find_first_not_of(" \t\r\n") != std::string::npos;
+  }
   void Buttons() {
-    const bool enabled = !busy && !external_busy && !confirming && !close_requested;
+    const bool enabled = reading == browse && !busy && !external_busy && !confirming && !close_requested;
+    const auto *choice = Choice();
     EnableWindow(GetDlgItem(window, choices), enabled && !snapshot.choices.empty());
     EnableWindow(GetDlgItem(window, refresh), enabled);
     EnableWindow(GetDlgItem(window, prereleases), enabled && options.supports_prerelease_filter);
-    EnableWindow(GetDlgItem(window, install), enabled && Choice() && bool(options.install));
+    EnableWindow(GetDlgItem(window, notes), enabled && HasNotes(choice));
+    EnableWindow(GetDlgItem(window, details), enabled);
+    EnableWindow(GetDlgItem(window, install), enabled && choice && bool(options.install));
     const bool secondary = HasSecondary();
-    ShowWindow(GetDlgItem(window, restore), secondary || options.show_restore_button ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, restore),
+               reading == browse && (secondary || options.show_restore_button) ? SW_SHOW : SW_HIDE);
     EnableWindow(GetDlgItem(window, restore),
                  enabled && (secondary || (options.show_restore_button && !snapshot.backup_key.empty() && options.restore)));
     SetDlgItemTextW(window, restore,
@@ -97,11 +108,63 @@ struct MaintenancePanel::Impl {
                              : layout.dense ? L"Restore" : L"Restore backup");
     SetDlgItemTextW(window, close, L"Close");
   }
+  void Page(Control page) {
+    // Keep the picker and its selection alive. Neither reading nor returning
+    // inspects the installation or invokes any producer action.
+    const auto opener = reading;
+    reading = page;
+    const bool main = reading == browse;
+    for (const auto id : {installed, choices, refresh, notes, hint, status, details, progress, close, install})
+      ShowWindow(GetDlgItem(window, id), main ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, prereleases), main && options.supports_prerelease_filter ? SW_SHOW : SW_HIDE);
+    for (const auto id : {reader_title, reader, back})
+      ShowWindow(GetDlgItem(window, id), main ? SW_HIDE : SW_SHOW);
+    if (main) {
+      SetDlgItemTextW(window, reader_title, L"");
+      SetDlgItemTextW(window, reader, L"");
+    }
+    Buttons();
+    InvalidateRect(window, nullptr, TRUE);
+    SetFocus(GetDlgItem(window, main ? opener : reader));
+    Notify();
+  }
+  void Read(Control source) {
+    std::wstring title, text;
+    if (source == notes) {
+      const auto *choice = Choice();
+      if (!HasNotes(choice))
+        return;
+      title = L"Release notes · " + PanelWide(choice->label);
+      text = PanelWide(choice->notes);
+    } else {
+      title = L"Installation details";
+      text = PanelWide(snapshot.installed);
+      for (const auto *part : {&result, &snapshot.summary, &snapshot.details})
+        if (!part->empty())
+          text += (text.empty() ? L"" : L"\r\n\r\n") + PanelWide(*part);
+      if (const auto *choice = Choice(); choice && !choice->hint.empty())
+        text += L"\r\n\r\n" + PanelWide(choice->label) + L"\r\n" + PanelWide(choice->hint);
+    }
+    SetDlgItemTextW(window, reader_title, title.c_str());
+    SetDlgItemTextW(window, reader, text.c_str());
+    ShowScrollBar(GetDlgItem(window, reader), SB_VERT, TRUE);
+    SendDlgItemMessageW(window, reader, EM_SETSEL, 0, 0);
+    SendDlgItemMessageW(window, reader, EM_SCROLLCARET, 0, 0);
+    Page(source);
+  }
   void Selected() {
     const auto *choice = Choice();
     selection = choice ? choice->key : std::string{};
-    SetDlgItemTextW(window, notes, PanelWide(choice ? choice->notes : std::string{}).c_str());
-    ShowScrollBar(GetDlgItem(window, notes), SB_VERT, TRUE);
+    std::wstring guidance;
+    if (!choice)
+      guidance = snapshot.choices.empty() ? L"No available versions" : L"Choose a version";
+    else if (!choice->hint.empty())
+      guidance = PanelWide(choice->hint);
+    else if (choice->published && !HasNotes(choice))
+      guidance = L"Release notes are unavailable for this version.";
+    else
+      guidance = PanelWide(choice->label);
+    SetDlgItemTextW(window, hint, guidance.c_str());
     SetDlgItemTextW(
         window, install,
         PanelWide(choice && !choice->action_label.empty() ? choice->action_label : "Install selected").c_str());
@@ -124,13 +187,16 @@ struct MaintenancePanel::Impl {
     if (!snapshot.choices.empty())
       SendDlgItemMessageW(window, choices, CB_SETCURSEL, selected, 0);
     Selected();
-    auto text = result;
-    if (!snapshot.details.empty())
-      text += (text.empty() ? "" : "\r\n\r\n") + snapshot.details;
-    Status(text, result_error);
+    const auto &summary = snapshot.summary.empty() ? snapshot.details : snapshot.summary;
+    if (result.empty() || summary.empty())
+      Status(result.empty() ? summary : result, result_error || snapshot.warning);
+    else if (snapshot.warning && !result_error)
+      Status(summary + "\r\n" + result, true);
+    else
+      Status(result + "\r\n" + summary, result_error || snapshot.warning);
   }
   void Begin(bool inspect, WindowsMaintenancePanelChoice choice = {}, std::string backup = {}, std::string secondary = {}) {
-    if (busy || external_busy)
+    if (busy || external_busy || reading != browse)
       return;
     if (worker.joinable())
       worker.join();
@@ -139,6 +205,7 @@ struct MaintenancePanel::Impl {
     result.clear();
     pending_valid = false;
     result_error = false;
+    SetDlgItemTextW(window, hint, inspect ? L"Checking installation" : L"Working…");
     SendDlgItemMessageW(window, progress, PBM_SETMARQUEE, TRUE, 40);
     Status(inspect ? "Checking this installation and available choices…"
                    : "Preparing the selected operation. Review any sessions before continuing.");
@@ -219,18 +286,20 @@ struct MaintenancePanel::Impl {
     layout = MaintenancePanelLayout({MulDiv(client.right, 96, theme.dpi), MulDiv(client.bottom, 96, theme.dpi)});
     const auto place = [&](int id, Box box, Font font = Font::Body) { theme.Place(GetDlgItem(window, id), box, font); };
     auto installed_box = layout.installed;
-    constexpr int filter_width = 174;
-    if (options.supports_prerelease_filter)
-      installed_box.width -= filter_width + 12;
+    if (!options.supports_prerelease_filter)
+      installed_box.width = layout.width - 48;
     place(installed, installed_box, layout.dense ? Font::Small : Font::Body);
-    place(prereleases, {layout.width - 24 - filter_width, layout.installed.y, filter_width, 20});
+    place(prereleases, layout.prereleases);
     place(choices, layout.choices);
     SendDlgItemMessageW(window, choices, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), theme.Px(layout.dense ? 22 : 30));
     SendDlgItemMessageW(window, choices, CB_SETITEMHEIGHT, 0, theme.Px(layout.dense ? 22 : 30));
-    place(notes, layout.notes, layout.dense ? Font::Small : Font::Body);
-    place(notes_heading, layout.notes_heading, Font::Small);
-    place(status_heading, layout.status_heading, Font::Small);
+    place(notes, layout.notes, Font::Strong);
+    place(details, layout.details, Font::Strong);
+    place(hint, layout.hint, layout.dense ? Font::Small : Font::Strong);
     place(status, layout.status, layout.dense ? Font::Small : Font::Body);
+    place(reader_title, layout.reader_title, Font::Strong);
+    place(reader, layout.reader);
+    place(back, layout.back, Font::Strong);
     place(progress, layout.progress);
     place(refresh, layout.refresh, layout.dense ? Font::Small : Font::Strong);
     place(restore, layout.restore, layout.dense ? Font::Small : Font::Strong);
@@ -246,22 +315,27 @@ struct MaintenancePanel::Impl {
                           bool surface = true) {
       return theme.Control(window, kind, text, id, style, {0, 0, 1, 1}, font, surface);
     };
-    make(L"STATIC", L"Inspecting installation…", installed, SS_NOPREFIX);
+    make(L"STATIC", L"Inspecting installation…", installed, SS_NOPREFIX | SS_ENDELLIPSIS);
+    make(L"COMBOBOX", L"", choices, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP);
+    make(L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP, Font::Strong);
     make(L"BUTTON", L"Include prereleases", prereleases, BS_AUTOCHECKBOX | WS_TABSTOP);
     ShowWindow(GetDlgItem(window, prereleases), options.supports_prerelease_filter ? SW_SHOW : SW_HIDE);
     SendDlgItemMessageW(window, prereleases, BM_SETCHECK, BST_UNCHECKED, 0);
-    make(L"COMBOBOX", L"", choices, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP);
-    theme.Muted(make(L"STATIC", L"Release notes & details", notes_heading, SS_NOPREFIX, Font::Small));
-    make(L"EDIT", L"", notes, ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
-    theme.Muted(make(L"STATIC", L"Installation status", status_heading, SS_NOPREFIX, Font::Small));
-    make(L"EDIT", L"", status, ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
+    make(L"BUTTON", L"Release notes", notes, BS_OWNERDRAW | WS_TABSTOP, Font::Strong);
+    make(L"STATIC", L"", hint, SS_NOPREFIX, Font::Strong, false);
+    make(L"STATIC", L"", status, SS_NOPREFIX, Font::Body, false);
     make(PROGRESS_CLASSW, L"", progress, PBS_MARQUEE, Font::Body, false);
-    make(L"BUTTON", L"Refresh", refresh, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);
+    make(L"BUTTON", L"Installation details", details, BS_OWNERDRAW | WS_TABSTOP, Font::Strong);
     make(L"BUTTON", L"Restore backup", restore, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);
     make(L"BUTTON", L"Close", close, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);
     make(L"BUTTON", L"Install selected", install, BS_OWNERDRAW | WS_TABSTOP, Font::Strong, false);
     theme.Muted(
         make(L"EDIT", game.c_str(), installation, ES_READONLY | ES_AUTOHSCROLL | WS_TABSTOP, Font::Small, false));
+    make(L"STATIC", L"", reader_title, SS_NOPREFIX | SS_CENTERIMAGE | SS_ENDELLIPSIS, Font::Strong);
+    make(L"EDIT", L"", reader, ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP);
+    make(L"BUTTON", L"Back to Mod", back, BS_OWNERDRAW | WS_TABSTOP, Font::Strong);
+    for (const auto id : {reader_title, reader, back})
+      ShowWindow(GetDlgItem(window, id), SW_HIDE);
     initialized = true;
   }
   static LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
@@ -283,10 +357,14 @@ struct MaintenancePanel::Impl {
         return color;
       switch (message) {
       case WM_PAINT:
-        state->theme.Paint(window, {state->layout.cards[0], state->layout.cards[1]}, state->layout.footer,
-                           state->appearance, state->options.heading.c_str(),
-                           L"Inspect this installation. Choose an operation and review before changing it.",
-                           L"INSTALLATION", {}, state->layout.compact);
+        if (state->reading != browse)
+          state->theme.Paint(window, {state->layout.reader_card}, state->layout.height - 32, state->appearance,
+                             state->options.heading.c_str(), L"", L"INSTALLATION", {}, true);
+        else
+          state->theme.Paint(window, {state->layout.picker_card}, state->layout.footer,
+                             state->appearance, state->options.heading.c_str(),
+                             L"Choose a version to review before installing.",
+                             L"INSTALLATION", {}, state->layout.compact);
         return 0;
       case WM_ERASEBKGND:
         return 1;
@@ -306,9 +384,14 @@ struct MaintenancePanel::Impl {
         }
         break;
       case DM_GETDEFID:
-        return MAKELRESULT(install, DC_HASDEFID);
+        return state->reading == browse ? MAKELRESULT(install, DC_HASDEFID) : 0;
       case WM_COMMAND: {
         const auto id = LOWORD(wparam);
+        if (state->reading != browse) {
+          if ((id == back && HIWORD(wparam) == BN_CLICKED) || id == IDCANCEL)
+            state->Page(browse);
+          return 0;
+        }
         if (id == close || id == IDCANCEL) {
           if (state->parent && state->close_host)
             state->close_host();
@@ -320,6 +403,10 @@ struct MaintenancePanel::Impl {
           if (id == prereleases)
             SendDlgItemMessageW(window, prereleases, BM_SETCHECK,
                                 state->request.include_prereleases ? BST_CHECKED : BST_UNCHECKED, 0);
+          return 0;
+        }
+        if ((id == notes || id == details) && HIWORD(wparam) == BN_CLICKED) {
+          state->Read(static_cast<Control>(id));
           return 0;
         }
         if (id == prereleases && HIWORD(wparam) == BN_CLICKED && state->options.supports_prerelease_filter) {
@@ -495,6 +582,7 @@ MaintenancePanel::MaintenancePanel(HWND parent, const std::filesystem::path &gam
 MaintenancePanel::~MaintenancePanel() = default;
 HWND MaintenancePanel::Window() const noexcept { return impl_->window; }
 bool MaintenancePanel::Busy() const noexcept { return impl_->busy || impl_->confirming; }
+bool MaintenancePanel::Reading() const noexcept { return impl_->reading != browse; }
 void MaintenancePanel::RequestClose() { impl_->Close(); }
 void MaintenancePanel::ExternalBusy(bool busy) {
   impl_->external_busy = busy;
@@ -516,8 +604,16 @@ bool MaintenancePanel::Translate(MSG &message) {
   if (message.message != WM_KEYDOWN || (message.wParam != VK_RETURN && message.wParam != VK_ESCAPE))
     return false;
   auto &state = *impl_;
-  if (message.hwnd != state.window && !IsChild(state.window, message.hwnd))
+  const auto owner = Reading() && state.parent ? state.parent : state.window;
+  if (message.hwnd != owner && !IsChild(owner, message.hwnd))
     return false;
+  if (Reading()) {
+    if (message.wParam == VK_ESCAPE || message.hwnd == GetDlgItem(state.window, back))
+      state.Page(browse);
+    return true;
+  }
+  if (message.hwnd == GetDlgItem(state.window, reader) || message.hwnd == GetDlgItem(state.window, back))
+    return true;
   if (SendDlgItemMessageW(state.window, choices, CB_GETDROPPEDSTATE, 0, 0))
     return false;
   if (message.wParam == VK_ESCAPE) {

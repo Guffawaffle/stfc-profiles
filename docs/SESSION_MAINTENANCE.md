@@ -229,43 +229,59 @@ fixtures, separate from game-session or signed-update qualification.
 
 `windows_maintenance_panel.h` provides producer-neutral installation controls.
 `ShowWindowsMaintenancePanel` opens a standalone repair view. The optional fourth
-argument to `ShowWindowsLauncher` embeds the same implementation in a Mod tab;
-omitting it preserves the original picker API, controls and geometry. Opening the
+argument to `ShowWindowsLauncher` embeds the same implementation in a Mod tab.
+Omitting it preserves the original picker API, controls and geometry. Opening the
 tab performs inspection, without launching a game or installing a package.
 
 The producer supplies UTF-8 installed/details text, opaque choice keys and labels,
 notes, action labels, confirmation text, and an optional backup key/confirmation.
+Use `summary` for a short next step and `warning` for a condition that needs
+attention. The main page falls back to `details` when `summary` is empty.
+Each choice can supply an inline `hint`, such as a prerelease warning. Mark local
+backups with `published = false` and leave `notes` empty for releases without
+published notes. Neither condition disables an otherwise available action.
+
+**Release notes** opens the selected published version's notes when available.
+**Installation details** shows the installed state, operation result, summary and
+full inspection details, including errors that exceed the inline status area.
+Both use the same page in the current window. Focus moves to one scrollable,
+selectable read-only text field. **Back to Mod** or Escape restores the selected
+version, status and focus on the button that opened the reader. Reading performs
+no inspection. While reading, the main controls are hidden, navigation is locked
+and Enter can only activate Back. Neither reader is available during an operation.
+
 The SDK never interprets a version, discovers a release, verifies a signature or
 trusts these keys as authorization. Its inspect/install/restore callbacks retain
 all package and installation policy, including revalidation before applying any
 change and the shared session-review/coordinator flow when games must close.
-The panel confirms an installation or restoration before invoking its callback;
+The panel confirms an installation or restoration before invoking its callback.
 Refresh and external reveal never imply consent.
 
-One owned worker serializes producer callbacks; child panels never start a nested
-message loop. Successful operations re-inspect state before updating the controls.
-An exception clears actionable choices/backup state and displays the diagnostic
-until Refresh establishes current state. A producer should return verified local
-state and backup availability when only optional online choice discovery fails.
+One owned worker serializes producer callbacks. Child panels never start a nested
+message loop. After an operation, even a failed one, the worker re-inspects
+unless cancelled so the panel can offer current recovery actions. A failed
+inspection clears stale choices and backup authority. A producer should return
+verified local state and backup availability when only online discovery fails.
 Cancellation is advisory, and Close retains the parent until the worker reaches a
 safe completion. A callback that owns a session-review window must handle its own
-safe cancellation and return; it cannot rely on the panel to destroy that window.
+safe cancellation and return. The panel cannot destroy that window for it.
 
 While a producer operation or confirmation is pending, the launcher blocks tab
 changes, hidden Play/Enter and profile mutation. Existing profile launch admission
 and immutable catalog identity checks remain unchanged. The embedded Mod tab uses
-the same physical-installation `repair` presentation gate as standalone recovery;
-an external reveal selects the existing tab and reveals its parent. This protocol
+the same physical-installation `repair` presentation gate as standalone recovery.
+An external reveal selects the existing tab and reveals its parent. This protocol
 still grants no authority to install or close sessions.
 
 The embedded page reserves a permanent navigation strip and fits the existing
 440 by 288 minimum logical launcher frame with a 440 by 252 content viewport.
 Standalone installation controls prefer 886 by 576. Both presentations use the
-shared theme, native controls, copyable footer path and fixed notes/status
-viewports with scrolling. Selection, inspection, empty/offline results, long
-diagnostics, cancellation and completion cannot move or resize the frame or its
-controls. Native disposable fixtures cover these transitions independently of
-signed package and live game qualification.
+shared theme, native controls and a copyable footer path. The main page has no
+permanent scrolling text areas. Selection, reading, inspection, empty or offline
+results, long diagnostics, cancellation and completion leave the frame and
+control positions unchanged. Disposable native fixtures check both pages at
+100% through 200% scaling and exercise keyboard navigation in both hosts.
+Signed package and live game qualification remain separate.
 
 ## Current validation boundary
 

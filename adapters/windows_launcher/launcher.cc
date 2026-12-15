@@ -343,7 +343,7 @@ void Begin(HWND window, Window& state, Json request) {
 }
 void SyncPages(HWND window, Window& state) {
   if (!state.maintenance) return;
-  const bool locked = state.busy || (state.panel && state.panel->Busy());
+  const bool locked = state.busy || (state.panel && (state.panel->Busy() || state.panel->Reading()));
   EnableWindow(GetDlgItem(window, profiles_tab), !locked);
   EnableWindow(GetDlgItem(window, mod_tab), !locked);
   for (int id = profiles; id <= installation; ++id) {
@@ -445,6 +445,11 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         FitLayout(window, *state);
         Layout(window, *state);
         InvalidateRect(window, nullptr, TRUE);
+      }
+      if (message == WM_COMMAND && state->mod_selected && state->panel && state->panel->Reading()) {
+        if (LOWORD(wparam) == IDCANCEL)
+          SendMessageW(state->panel->Window(), WM_COMMAND, IDCANCEL, 0);
+        return 0;
       }
       if (message == WM_COMMAND && LOWORD(wparam) == IDCANCEL) {
         SendMessageW(window, WM_CLOSE, 0, 0);

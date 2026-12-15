@@ -12,6 +12,7 @@ public:
   ~MaintenancePanel();
   HWND Window() const noexcept;
   bool Busy() const noexcept;
+  bool Reading() const noexcept;
   void RequestClose();
   void ExternalBusy(bool busy);
   void Place(RECT bounds, UINT dpi);
