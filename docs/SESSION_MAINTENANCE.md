@@ -49,6 +49,25 @@ timeout never forces termination and never counts a still-running game as
 stopped. A new or uninspectable game remains a blocker at the final process and
 exclusive-installation checks.
 
+On Windows, a confirmed close writes best-effort JSON lines to
+`session-close.log` in the catalog root (normally `%LOCALAPPDATA%\STFC Profiles`).
+The installed worker writes the log. A download that has yet to install cannot
+change the behavior of that worker. Previewing sessions sends no close requests.
+
+Match the UTC millisecond timestamp and game PID to the attempt. A `request`
+counts matching top-level windows, visible windows, owned windows, eligible
+windows (visible and unowned), and successfully posted `WM_CLOSE` messages.
+The first 16 matching windows have individual flags and any posting error.
+Totals, the first posting error and any enumeration error cover the full scan.
+A successful post means Windows queued the request. Look for `exited`,
+`timeout` or `wait-failed` to see what happened next. A game that had already
+exited when checked gets an `already-exited` record.
+
+The log omits window titles, account and profile identifiers, arguments, paths
+and recovery data. A new group starts a fresh log when it has reached 1 MiB.
+An unavailable or unsafe log is skipped. The coordinator never reads this
+diagnostic file to decide which games to close or reopen.
+
 Working directories and their ancestor namespaces remain pinned through the
 operation, preserving relative `-ccm` routes. Named launches retain only
 `-stfc-profile`, `-ccm` and `-logFile` operands. Ordinary launches also retain the

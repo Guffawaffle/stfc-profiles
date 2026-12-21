@@ -1,4 +1,5 @@
 #include "../src/maintenance_plan.h"
+#include "../src/maintenance_close.h"
 #include <Windows.h>
 #include <limits>
 #include <algorithm>
@@ -90,6 +91,12 @@ int FixtureMain(int argc, char** argv) {
   auto window = CreateWindowW(type.lpszClassName, L"Disposable game fixture", WS_OVERLAPPEDWINDOW, 0, 0, 180, 120,
                               nullptr, nullptr, type.hInstance, nullptr);
   Check(window != nullptr, "Fixture window failed");
+  if (GetEnvironmentVariableW(L"STFC_MAINTENANCE_FIXTURE_OWNED_ONLY", nullptr, 0)) {
+    // Leave the unowned window hidden and show only a popup that it owns.
+    window = CreateWindowW(type.lpszClassName, L"Disposable game popup", WS_POPUP, 0, 0, 80, 60,
+                           window, nullptr, type.hInstance, nullptr);
+    Check(window != nullptr, "Fixture popup failed");
+  }
   ShowWindow(window, SW_SHOWNOACTIVATE);
   MSG message{};
   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -136,6 +143,20 @@ struct Fixture {
     Check(r.value("ok", false), "Fixture catalog operation failed");
     return r;
   }
+  std::map<DWORD, Json> CloseEvents() const {
+    std::ifstream input(catalog / "session-close.log");
+    Check(input.is_open(), "Missing session-close log");
+    std::map<DWORD, Json> events;
+    for (std::string line; std::getline(input, line);) {
+      for (const char* sensitive : {"Disposable game", "Synthetic profile", "alt.toml", "custom.log",
+                                    "--tracking_payload", "synthetic-private-token"})
+        Check(line.find(sensitive) == line.npos, "Session-close log disclosed private fixture data");
+      const auto record = Json::parse(line);
+      Check(record.at("utcMs").get<std::int64_t>() > 0, "Close diagnostic has no timestamp");
+      events[record.at("pid").get<DWORD>()][record.at("event").get<std::string>()] = record;
+    }
+    return events;
+  }
   std::string Profile(int index) {
     auto r = Call({{"operation", "create"}, {"name", "Synthetic profile " + std::to_string(index)}});
     auto id = r.at("profile").at("id").get<std::string>();
@@ -148,9 +169,11 @@ struct Fixture {
     std::wstring command = L"\"" + executable.native() + L"\"" + arguments;
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION child{};
-    Check(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
-                         (ordinary_cwd ? cwd : game).c_str(), &startup, &child),
-          "Fixture did not start");
+    if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        (ordinary_cwd ? cwd : game).c_str(), &startup, &child)) {
+      const auto error = GetLastError();
+      throw std::runtime_error("Fixture did not start (Windows error " + std::to_string(error) + ")");
+    }
     children.push_back(child.hProcess);
     CloseHandle(child.hThread);
     return child.dwProcessId;
@@ -302,6 +325,18 @@ void ThirteenSessions() {
   Throws([&] { fs::rename(f.cwd, f.game / "changed-cwd"); }, "Captured cwd namespace changed while reserved");
   c.Close({}, nullptr, std::chrono::seconds(10));
   Check(c.Plan().phase == "stopped", "Thirteen sessions did not close");
+  const auto events = f.CloseEvents();
+  Check(events.size() == c.Plan().sessions.size(), "Close diagnostics lost or added target PIDs");
+  for (const auto& session : c.Plan().sessions) {
+    const auto& target = events.at(session.process_id);
+    const auto& request = target.at("request");
+    Check(target.contains("exited") && !target.contains("timeout") && request.at("enumOk") == true &&
+              request.at("posted") > 0 && request.at("eligible") == request.at("posted"),
+          "Normal close did not record successful posting and process exit");
+    Check(std::ranges::any_of(request.at("windows"), [](const Json& w) {
+      return w.at("visible") == true && w.at("owned") == false && w.at("posted") == true && !w.contains("error");
+    }), "Successful WM_CLOSE lost its eligible window details");
+  }
   std::cout << "13-session snapshot, ordinary routing, reservation and graceful close passed\n";
 }
 void OrdinaryRestartAndContinuation() {
@@ -570,7 +605,7 @@ void InvalidRoute() {
 void CancelAndCloseTimeout() {
   Fixture f;
   SetEnvironmentVariableW(L"STFC_MAINTENANCE_FIXTURE_IGNORE_CLOSE", L"1");
-  const auto pid = f.Start();
+  const auto pid = f.Start(L" --tracking_payload synthetic-private-token");
   SetEnvironmentVariableW(L"STFC_MAINTENANCE_FIXTURE_IGNORE_CLOSE", nullptr);
   f.Wait(1);
   MaintenanceCoordinator c(f.catalog, f.game);
@@ -585,7 +620,69 @@ void CancelAndCloseTimeout() {
   auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
   Check(process && WaitForSingleObject(process, 0) == WAIT_TIMEOUT, "Close timeout terminated the game");
   CloseHandle(process);
+  const auto target = f.CloseEvents().at(pid);
+  Check(target.at("request").at("posted") > 0 && target.contains("timeout") && !target.contains("exited"),
+        "Ignored WM_CLOSE did not distinguish posting from timeout");
   std::cout << "Cancellation and close timeout preserve the live session passed\n";
+}
+void RejectedClosePost() {
+  detail::CloseRequest request{123};
+  request.enum_ok = true;
+  const auto deny = [] { SetLastError(ERROR_ACCESS_DENIED); return FALSE; };
+  request.Observe(true, false, deny);
+  const auto failed = request.Details();
+  Check(failed.at("eligible") == 1 && failed.at("posted") == 0 &&
+            failed.at("windows").at(0).at("error") == ERROR_ACCESS_DENIED,
+        "Rejected WM_CLOSE lost its Windows error");
+
+  detail::CloseRequest many{123};
+  for (std::size_t i = 0; i < many.windows.size(); ++i)
+    many.Observe(false, false, [] { return TRUE; });
+  many.Observe(true, false, deny);
+  many.Observe(true, false, [] { return TRUE; });
+  many.enum_error = ERROR_INVALID_HANDLE;
+  const auto partial = many.Details();
+  Check(partial.at("matched") == many.windows.size() + 2 && partial.at("windows").size() == many.windows.size() &&
+            partial.at("eligible") == 2 && partial.at("posted") == 1 &&
+            partial.at("firstPostError") == ERROR_ACCESS_DENIED && partial.at("enumError") == ERROR_INVALID_HANDLE,
+        "Window sample cap changed delivery or lost aggregate errors");
+}
+void NoEligibleWindow() {
+  Fixture f;
+  std::ofstream(f.catalog / "session-close.log", std::ios::binary) << std::string(1024 * 1024, 'x');
+  SetEnvironmentVariableW(L"STFC_MAINTENANCE_FIXTURE_OWNED_ONLY", L"1");
+  const auto pid = f.Start();
+  SetEnvironmentVariableW(L"STFC_MAINTENANCE_FIXTURE_OWNED_ONLY", nullptr);
+  f.Wait(1);
+  MaintenanceCoordinator c(f.catalog, f.game);
+  c.Reserve();
+  Throws([&] { c.Close({}, nullptr, std::chrono::seconds(1)); }, "Hidden and owned windows allowed shutdown");
+  const auto target = f.CloseEvents().at(pid);
+  const auto& request = target.at("request");
+  Check(target.contains("timeout") && request.at("enumOk") == true && request.at("matched") >= 2 &&
+            request.at("visible") >= 1 && request.at("owned") >= 1 && request.at("eligible") == 0 &&
+            request.at("posted") == 0, "Ineligible windows were mistaken for a delivery failure");
+  bool hidden = false, owned = false;
+  for (const auto& w : request.at("windows")) {
+    Check(w.at("posted") == false && !w.contains("error"), "Skipped window recorded a posting attempt");
+    hidden |= w.at("visible") == false && w.at("owned") == false;
+    owned |= w.at("visible") == true && w.at("owned") == true;
+  }
+  Check(hidden && owned, "Hidden and owned windows were not distinguished");
+}
+void UnsafeCloseLog() {
+  Fixture f;
+  const auto other = f.root / "unrelated.txt";
+  std::ofstream(other, std::ios::binary) << "preserve";
+  fs::create_hard_link(other, f.catalog / "session-close.log");
+  f.Start();
+  f.Wait(1);
+  MaintenanceCoordinator c(f.catalog, f.game);
+  c.Reserve();
+  c.Close({}, nullptr, std::chrono::seconds(10));
+  std::ifstream input(other, std::ios::binary);
+  const std::string contents{std::istreambuf_iterator<char>(input), {}};
+  Check(c.Plan().phase == "stopped" && contents == "preserve", "Unsafe log blocked shutdown or changed its target");
 }
 void PlanCapacity() {
   MaintenancePlan plan;
@@ -646,6 +743,10 @@ int main(int argc, char** argv) {
     OfficialLauncherRestart();
     InvalidRoute();
     CancelAndCloseTimeout();
+    RejectedClosePost();
+    NoEligibleWindow();
+    UnsafeCloseLog();
+    std::cout << "Close diagnostics, skipped windows, rejected requests and safe log handling passed\n";
     InterruptedReopenRecovery();
     InterruptedReopenRejectsChangedState();
     return 0;

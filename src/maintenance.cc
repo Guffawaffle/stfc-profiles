@@ -5,12 +5,14 @@
 #include "process_activity.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <thread>
 #if _WIN32
 #include <Windows.h>
+#include "maintenance_close.h"
 #include <TlHelp32.h>
 #include <bcrypt.h>
 #include <shellapi.h>
@@ -165,6 +167,19 @@ std::wstring AdmissionEvent(std::string_view authorization, DWORD pid) {
   return L"Local\\STFCProfilesMaintenanceAdmission-" + std::wstring(authorization.begin(), authorization.end()) + L"-" +
          std::to_wstring(pid);
 }
+fs::path RetainedPath(HANDLE file) {
+  std::wstring resolved(32768, L'\0');
+  const auto n = GetFinalPathNameByHandleW(file, resolved.data(), static_cast<DWORD>(resolved.size()),
+                                           FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (!n || n >= resolved.size())
+    Fail("invalid_path", "Could not retain the maintenance file path.");
+  resolved.resize(n);
+  if (resolved.starts_with(L"\\\\?\\UNC\\"))
+    resolved = L"\\\\" + resolved.substr(8);
+  else if (resolved.starts_with(L"\\\\?\\"))
+    resolved.erase(0, 4);
+  return resolved;
+}
 struct Gate {
   Handle file;
   bool locked = false;
@@ -183,17 +198,7 @@ struct Gate {
         !GetFileInformationByHandle(file.value, &info) ||
         attr.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) || info.nNumberOfLinks != 1)
       Fail("invalid_path", "Maintenance coordination requires an ordinary singly linked lifecycle file.");
-    std::wstring resolved(32768, L'\0');
-    const auto n = GetFinalPathNameByHandleW(file.value, resolved.data(), static_cast<DWORD>(resolved.size()),
-                                             FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-    if (!n || n >= resolved.size())
-      Fail("invalid_path", "Could not retain the maintenance lifecycle path.");
-    resolved.resize(n);
-    if (resolved.starts_with(L"\\\\?\\UNC\\"))
-      resolved = L"\\\\" + resolved.substr(8);
-    else if (resolved.starts_with(L"\\\\?\\"))
-      resolved.erase(0, 4);
-    if (!SamePath(fs::path(resolved), path))
+    if (!SamePath(RetainedPath(file.value), path))
       Fail("root_redirected", "The maintenance lifecycle path was redirected.");
   }
   ~Gate() {
@@ -455,10 +460,6 @@ Handle Captured(const MaintenanceSession& row) {
     Fail("session_changed", "A captured game identity changed; it will not be closed.");
   return process;
 }
-struct Closing {
-  DWORD pid;
-  bool requested = false;
-};
 // Atomic job admission prevents an owner crash from leaving a suspended child
 // that looks live to recovery but can never finish startup.
 struct StartupJob {
@@ -491,14 +492,50 @@ struct StartupJob {
       Fail("launch_failed","Could not complete ordinary startup-job admission.");
   }
 };
-BOOL CALLBACK CloseWindow(HWND window, LPARAM raw) {
-  auto& c = *reinterpret_cast<Closing*>(raw);
+BOOL CALLBACK CloseWindow(HWND window, LPARAM raw) noexcept {
+  auto& request = *reinterpret_cast<detail::CloseRequest*>(raw);
   DWORD pid = 0;
   GetWindowThreadProcessId(window, &pid);
-  if (pid == c.pid && IsWindowVisible(window) && !GetWindow(window, GW_OWNER))
-    if (PostMessageW(window, WM_CLOSE, 0, 0))
-      c.requested = true;
+  if (pid == request.pid)
+    request.Observe(IsWindowVisible(window) != FALSE, GetWindow(window, GW_OWNER) != nullptr,
+                    [window] { return PostMessageW(window, WM_CLOSE, 0, 0); });
   return TRUE;
+}
+
+// A detached maintenance worker has no game logger. Keep only structural facts about the
+// confirmed PID. Never serialize a session, a window title, a command line or a recovery token.
+void LogClose(const fs::path& root, DWORD pid, const char* event, const detail::CloseRequest* request = nullptr,
+              bool first = false, DWORD error = 0) noexcept {
+  try {
+    using namespace std::chrono;
+    const auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    Json record{{"utcMs", now}, {"pid", pid}, {"event", event}};
+    if (request)
+      record.update(request->Details());
+    if (error)
+      record["error"] = error;
+    const auto line = record.dump() + '\n';
+    const auto path = root / "session-close.log";
+    Handle file(CreateFileW(path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!file || GetFileType(file.value) != FILE_TYPE_DISK || !GetFileInformationByHandle(file.value, &info) ||
+        info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY) || info.nNumberOfLinks != 1)
+      return;
+    if (!SamePath(RetainedPath(file.value), path))
+      return;
+    LARGE_INTEGER end{};
+    if (!SetFilePointerEx(file.value, {}, &end, FILE_END))
+      return;
+    // Roll only at the start of a new group so a timeout cannot lose its request.
+    if (first && end.QuadPart >= 1024 * 1024 &&
+        (!SetFilePointerEx(file.value, {}, nullptr, FILE_BEGIN) || !SetEndOfFile(file.value)))
+      return;
+    DWORD written = 0;
+    WriteFile(file.value, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+  } catch (...) {
+    // Diagnostics must never block a normal close or change the maintenance outcome.
+  }
 }
 #endif
 MaintenancePlan Decode(std::string_view text) {
@@ -908,16 +945,27 @@ void MaintenanceCoordinator::Close(const MaintenanceProgress& progress, const st
     }
     auto process = Captured(row);
     if (!process) {
+      LogClose(impl_->root, row.process_id, "already-exited", nullptr, captured.empty());
       row.phase = "stopped";
       captured.emplace_back();
       impl_->Notify(progress);
       continue;
     }
-    Closing closing{row.process_id};
-    EnumWindows(CloseWindow, reinterpret_cast<LPARAM>(&closing));
-    row.phase = closing.requested ? "closing" : "close-failed";
-    if (!closing.requested)
-      row.message = "The game has no available window to request a normal close. Close it manually.";
+    detail::CloseRequest closing{row.process_id};
+    SetLastError(ERROR_SUCCESS);
+    closing.enum_ok = EnumWindows(CloseWindow, reinterpret_cast<LPARAM>(&closing)) != FALSE;
+    if (!closing.enum_ok)
+      closing.enum_error = GetLastError();
+    LogClose(impl_->root, row.process_id, "request", &closing, captured.empty());
+    row.phase = closing.posted ? "closing" : "close-failed";
+    if (!closing.posted) {
+      if (closing.eligible)
+        row.message = "Windows could not send the close request. Close the game manually.";
+      else if (!closing.enum_ok)
+        row.message = "Windows could not list the game windows. Close the game manually.";
+      else
+        row.message = "The game has no available window to request a normal close. Close it manually.";
+    }
     captured.push_back(std::move(process));
     impl_->Notify(progress);
   }
@@ -926,12 +974,22 @@ void MaintenanceCoordinator::Close(const MaintenanceProgress& progress, const st
     bool active = false;
     for (std::size_t i = 0; i < captured.size(); ++i) {
       auto& row = impl_->plan.sessions[i];
-      if (captured[i] && WaitForSingleObject(captured[i].value, 0) == WAIT_TIMEOUT)
+      if (!captured[i] || row.phase == "stopped")
+        continue;
+      const auto result = WaitForSingleObject(captured[i].value, 0);
+      if (result == WAIT_TIMEOUT)
         active = true;
-      else if (row.phase != "stopped") {
+      else if (result == WAIT_OBJECT_0) {
+        LogClose(impl_->root, row.process_id, "exited");
         row.phase = "stopped";
         row.message.clear();
         impl_->Notify(progress);
+      } else {
+        LogClose(impl_->root, row.process_id, "wait-failed", nullptr, false, GetLastError());
+        row.phase = impl_->plan.phase = "close-failed";
+        row.message = impl_->plan.message = "Could not confirm that a game exited. Close it manually and retry.";
+        impl_->Notify(progress);
+        Fail("process_unobservable", row.message);
       }
     }
     if (!active) {
@@ -945,6 +1003,9 @@ void MaintenanceCoordinator::Close(const MaintenanceProgress& progress, const st
       return;
     }
     if (std::chrono::steady_clock::now() >= deadline) {
+      for (const auto& row : impl_->plan.sessions)
+        if (row.phase != "stopped")
+          LogClose(impl_->root, row.process_id, "timeout");
       impl_->plan.phase = "close-failed";
       impl_->plan.message = "Some games are still running. Close them, then retry. Nothing was installed.";
       impl_->Notify(progress);
