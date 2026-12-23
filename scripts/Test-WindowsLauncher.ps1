@@ -13,7 +13,8 @@ $binaries = [ordered]@{}
 $sourceBefore = $null
 $passed = $false
 $captureVariables = @('STFC_UI_FIXTURE_CAPTURE', 'STFC_UI_FIXTURE_DIAGNOSTIC_CAPTURE',
-    'STFC_UI_FIXTURE_PANEL_CAPTURE', 'STFC_UI_FIXTURE_READER_CAPTURE')
+    'STFC_UI_FIXTURE_PANEL_CAPTURE', 'STFC_UI_FIXTURE_READER_CAPTURE',
+    'STFC_UI_FIXTURE_ACTIVE_CAPTURE', 'STFC_UI_FIXTURE_ARCHIVED_CAPTURE', 'STFC_UI_FIXTURE_DELETE_CAPTURE')
 $previousCapture = @{}
 foreach ($variable in $captureVariables) {
     $previousCapture[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process')
@@ -66,6 +67,9 @@ function Invoke-Fixture {
         if ($Target -eq 'windows-launcher-ui-tests') {
             $env:STFC_UI_FIXTURE_PANEL_CAPTURE = Join-Path $outputRoot 'mod.png'
             $env:STFC_UI_FIXTURE_READER_CAPTURE = Join-Path $outputRoot 'reader.png'
+            $env:STFC_UI_FIXTURE_ACTIVE_CAPTURE = Join-Path $outputRoot 'active.png'
+            $env:STFC_UI_FIXTURE_ARCHIVED_CAPTURE = Join-Path $outputRoot 'archived.png'
+            $env:STFC_UI_FIXTURE_DELETE_CAPTURE = Join-Path $outputRoot 'delete.png'
         }
     }
     Invoke-RecordedCommand -Executable $binary -Arguments $Arguments

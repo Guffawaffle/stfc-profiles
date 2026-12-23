@@ -5,6 +5,7 @@
 #include "stfc_profiles/windows_maintenance.h"
 #include "stfc_profiles/catalog.h"
 #include "../adapters/windows_launcher/layout.h"
+#include "../adapters/windows_launcher/picker.h"
 #include <Windows.h>
 #include <gdiplus.h>
 #include <nlohmann/json.hpp>
@@ -27,6 +28,11 @@ using namespace std::chrono_literals;
 constexpr char ordinary_id[] = "11111111111111111111111111111111";
 constexpr char stopped_id[] = "22222222222222222222222222222222";
 constexpr char running_id[] = "33333333333333333333333333333333";
+constexpr char managed_id[] = "44444444444444444444444444444444";
+enum class Managed { Absent, Active, Archived };
+std::atomic<Managed> managed = Managed::Absent;
+std::atomic_int opened = 0, archived_reads = 0, changes = 0;
+std::atomic_bool stale_selection = false;
 std::atomic<DWORD> ui_thread = 0;
 std::atomic_int requests = 0, admissions = 0, launches = 0, reply_mode = 0;
 std::atomic_int quiet_requests = 0, default_requests = 0, active_requests = 0;
@@ -515,7 +521,22 @@ void QuietSessionChanges(HWND window, const Geometry& geometry) {
   std::cout << "Picker automatic observation passed: external closure, idle stability, draft/focus and open dropdown\n";
 }
 Json Entry(const char* id, std::string name, const char* kind, const char* activity) {
-  return {{"id", id}, {"name", std::move(name)}, {"kind", kind}, {"activity", activity}, {"revision", "fixture"}};
+  return {{"id", id}, {"name", std::move(name)}, {"kind", kind}, {"activity", activity},
+          {"state", "active"}, {"revision", "fixture"}};
+}
+Json ManagedEntry() {
+  auto entry = Entry(managed_id, "Science & 星", "isolated", "stopped");
+  const bool archived = managed == Managed::Archived;
+  entry["state"] = archived ? "archived" : "active";
+  entry["revision"] = archived ? "archived-revision" : "active-revision";
+  entry["directory"] = archived ? "C:/fixture/archives/星" : "C:/fixture/profiles/星";
+  return entry;
+}
+void FolderSink(const std::filesystem::path& directory) {
+  Require(GetCurrentThreadId() != ui_thread.load(), "Explorer dispatch blocked the UI thread");
+  const auto expected = opened == 0 ? L"C:/fixture" : opened == 1 ? L"C:/fixture/profiles/星" : L"C:/fixture/archives/星";
+  Require(directory == expected, "folder action did not follow the catalog response");
+  ++opened;
 }
 struct Admission final : stfc::profiles::LauncherAdmission {};
 void PickerFooterContract(const stfc::profiles::windows_ui::PickerLayout& layout) {
@@ -532,8 +553,16 @@ void PickerFooterContract(const stfc::profiles::windows_ui::PickerLayout& layout
   };
   for (const auto box :
        {layout.profile_label, layout.name_label, layout.name, layout.create, layout.rename, layout.status_label,
-        layout.status, layout.progress, layout.refresh, layout.primary, path, layout.name_field})
+        layout.status, layout.progress, layout.refresh, layout.primary, path, layout.name_field, layout.active,
+        layout.archived, layout.folder, layout.repair, layout.archive, layout.restore, layout.archive_hint, layout.erase})
     bounded(box);
+  const auto left_of = [](auto a, auto b) { return a.x + a.width < b.x; };
+  Require(left_of(layout.active, layout.archived) && left_of(layout.combo, layout.folder) &&
+              left_of(layout.archive_hint, layout.erase) && left_of(layout.refresh, layout.repair) &&
+              left_of(layout.repair, layout.archive) && left_of(layout.archive, layout.primary) &&
+              left_of(layout.repair, layout.restore) && layout.restore.y + layout.restore.height <= path.y &&
+              layout.folder.y + layout.folder.height <= layout.erase.y,
+          "profile management controls overlap");
   for (const auto box : layout.cards)
     bounded(box);
   auto closed_combo = layout.combo;
@@ -571,7 +600,8 @@ void PickerWorkAreaMatrix() {
       };
       for (const auto box :
            {layout.profile_label, layout.name_label, layout.name, layout.create, layout.rename, layout.status_label,
-            layout.status, layout.progress, layout.refresh, layout.primary, layout.installation, layout.name_field})
+            layout.status, layout.progress, layout.refresh, layout.primary, layout.installation, layout.name_field,
+            layout.active, layout.archived, layout.folder, layout.repair, layout.archive, layout.restore, layout.erase})
         visible(box);
       for (const auto box : layout.cards)
         visible(box);
@@ -611,6 +641,31 @@ std::string ExecuteCatalogRequest(std::string_view request) {
   Require(parsed.at("apiVersion") == 2, "picker changed catalog protocol");
   const auto operation = parsed.at("operation").get<std::string>();
   ++requests;
+  if (operation == "catalog-location")
+    return Json{{"ok", true}, {"catalogRoot", "C:/fixture"}}.dump();
+  if (operation == "label" || operation == "archive" || operation == "restore" || operation == "delete") {
+    Require(managed != Managed::Absent && parsed.at("id") == managed_id &&
+                parsed.at("expectedRevision") == ManagedEntry().at("revision"),
+            "management lost the selected identity or revision");
+    const bool archived = managed == Managed::Archived;
+    if (stale_selection.exchange(false))
+      return Json{{"ok", false}, {"error", {{"message", "Fixture revision changed. Refresh."}}}}.dump();
+    if (operation == "label") {
+      Require(parsed.at("archived") == archived, "label refreshed the wrong catalog");
+      return Json{{"ok", true}, {"profile", ManagedEntry()}, {"labelWarning", "Fixture label warning."}}.dump();
+    }
+    if (operation == "delete") {
+      Require(archived && parsed.at("archived") == true && parsed.at("permanent") == true,
+              "permanent deletion lost its explicit archived scope");
+      ++changes;
+      managed = Managed::Absent;
+      return Json{{"ok", true}, {"id", managed_id}, {"deleted", true}}.dump();
+    }
+    Require(archived == (operation == "restore") && !parsed.contains("permanent"), "invalid archive transition");
+    ++changes;
+    managed = archived ? Managed::Active : Managed::Archived;
+    return Json{{"ok", true}, {"profile", ManagedEntry()}}.dump();
+  }
   if (operation == "inspect-recovery") {
     ++recovery_inspections;
     if (hold_recovery) {
@@ -680,11 +735,18 @@ std::string ExecuteCatalogRequest(std::string_view request) {
   if (reply_mode == 1)
     return Json{{"ok", false}, {"error", {{"message", LongError()}}}}.dump();
   Json profiles = Json::array();
-  if (reply_mode != 2) {
+  if (parsed.value("archived", false)) {
+    Require(!parsed.value("ensureDefault", false), "archived observation tried to create Default");
+    ++archived_reads;
+    if (managed == Managed::Archived)
+      profiles.push_back(ManagedEntry());
+  } else if (reply_mode != 2) {
     profiles.push_back(Entry(ordinary_id, "Default", "windows-user",
       ordinary_activity == 1 ? "running" : ordinary_activity == 2 ? "unavailable" : "stopped"));
     profiles.push_back(Entry(stopped_id, LongName(), "isolated", launched ? "running" : "stopped"));
     profiles.push_back(Entry(running_id, "Already running", "isolated", externally_running ? "running" : "stopped"));
+    if (managed == Managed::Active)
+      profiles.push_back(ManagedEntry());
     if (reply_mode == 3) {
       for (int index = 0; index != 30; ++index) {
         std::array<char, 33> id{};
@@ -1324,6 +1386,116 @@ void CloseRecoveryDialogs() {
     std::this_thread::sleep_for(20ms);
   }
 }
+void ProfileManagement(HWND window, const Geometry& geometry) {
+  const auto combo = GetDlgItem(window, 101), edit = GetDlgItem(window, 102), play = GetDlgItem(window, 103),
+             refresh = GetDlgItem(window, 106), status = GetDlgItem(window, 107), active = GetDlgItem(window, 116),
+             archived = GetDlgItem(window, 117), folder = GetDlgItem(window, 118), archive = GetDlgItem(window, 119),
+             restore = GetDlgItem(window, 120), erase = GetDlgItem(window, 121);
+  const auto click = [](HWND control) {
+    Require(IsWindowEnabled(control) && IsWindowVisible(control), "management action unavailable");
+    SendMessageW(control, BM_CLICK, 0, 0);
+  };
+  const auto ready = [&] {
+    Wait([&] { return IsWindowEnabled(refresh) && IsWindowEnabled(window); });
+    Flushed(window);
+    Unshifted(window, geometry);
+  };
+  const auto confirm = [&](HWND button, const wchar_t* title) {
+    Require(IsWindowVisible(button) && IsWindowEnabled(button), "confirmation action unavailable");
+    PostMessageW(button, BM_CLICK, 0, 0);
+    const auto dialog = RecoveryDialog(title);
+    Flushed(dialog);
+    Require(LOWORD(SendMessageW(dialog, DM_GETDEFID, 0, 0)) == IDCANCEL &&
+                RecoveryTextContains(dialog, L"Science & 星") &&
+                RecoveryTextContains(dialog, L"44444444444444444444444444444444"),
+            "confirmation lost the profile identity or safe Enter default");
+    return dialog;
+  };
+  const auto finish = [&](HWND dialog, int action) {
+    PostMessageW(dialog, WM_COMMAND, action, 0);
+    Wait([&] { return !IsWindow(dialog); });
+    Flushed(window);
+    ready();
+  };
+  Require(!IsWindowEnabled(archive) && !IsWindowEnabled(GetDlgItem(window, 105)) && !IsWindowVisible(erase),
+          "ordinary setup exposed profile mutations");
+  click(folder);
+  ready();
+  Require(opened == 1, "ordinary setup did not open the Profiles root");
+  Select(window, 2);
+  Require(!IsWindowEnabled(archive), "running profile allowed archiving");
+  click(archived);
+  ready();
+  Require(!IsWindowVisible(play) && !IsWindowVisible(edit) && !IsWindowEnabled(erase) &&
+              !IsWindowEnabled(restore) && Text(status).find(L"No archived") != std::wstring::npos,
+          "empty archive retained active actions");
+  managed = Managed::Active;
+  click(active);
+  ready();
+  Require(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 2, "returning from Archived lost the active selection");
+  Select(window, 3);
+  SetWindowTextW(edit, L"Draft name");
+  click(folder);
+  ready();
+  Require(opened == 2 && Text(edit) == L"Draft name" && Text(status) == L"Fixture label warning.",
+          "opening a folder lost the draft name or label warning");
+  finish(confirm(archive, L"Archive profile?"), IDCANCEL);
+  Require(changes == 0, "cancelling archive changed a profile");
+  stale_selection = true;
+  finish(confirm(archive, L"Archive profile?"), IDOK);
+  Require(changes == 0 && Text(status).find(L"revision changed") != std::wstring::npos &&
+              !IsWindowEnabled(archive), "stale archive selection remained actionable");
+  click(refresh);
+  ready();
+  Capture(window, L"STFC_UI_FIXTURE_ACTIVE_CAPTURE");
+  finish(confirm(archive, L"Archive profile?"), IDOK);
+  Require(changes == 1 && IsWindowEnabled(restore) && IsWindowEnabled(erase) && !IsWindowVisible(play) &&
+              !IsWindowEnabled(play) && !IsWindowEnabled(GetDlgItem(window, 104)) &&
+              SendMessageW(combo, CB_GETCURSEL, 0, 0) == 0, "archive did not follow the selected profile");
+  const auto reads = archived_reads.load();
+  Wait([&] { return archived_reads > reads; }, "archive idle observation read the active catalog");
+  SendMessageW(window, WM_COMMAND, 103, 0);
+  Require(launches == 0 && admissions == 0, "archived selection launched a game");
+  Capture(window, L"STFC_UI_FIXTURE_ARCHIVED_CAPTURE");
+  click(folder);
+  ready();
+  Require(opened == 3, "archived folder did not use the selected archive");
+  click(restore);
+  ready();
+  Require(changes == 2 && IsWindowEnabled(play) && SendMessageW(combo, CB_GETCURSEL, 0, 0) == 3 &&
+              Text(edit) == L"Science & 星", "restore lost the active selection");
+  finish(confirm(archive, L"Archive profile?"), IDOK);
+  click(active);
+  ready();
+  click(archived);
+  ready();
+  Require(!IsWindowEnabled(erase) && SendMessageW(combo, CB_GETCURSEL, 0, 0) == CB_ERR,
+          "switching to Archived preselected a deletion target");
+  Select(window, 0);
+  auto dialog = confirm(erase, L"Delete profile permanently?");
+  const auto input = GetDlgItem(dialog, 1201);
+  Require(input && !IsWindowEnabled(GetDlgItem(dialog, IDOK)), "delete did not require a typed name");
+  for (const auto* wrong : {L"science & 星", L"Science & 星 "}) {
+    SetWindowTextW(input, wrong);
+    SendMessageW(dialog, WM_COMMAND, IDOK, 0);
+    Require(IsWindow(dialog) && !IsWindowEnabled(GetDlgItem(dialog, IDOK)) && changes == 3,
+            "a mismatched name allowed permanent deletion");
+  }
+  Capture(dialog, L"STFC_UI_FIXTURE_DELETE_CAPTURE");
+  SetWindowTextW(input, L"Science & 星");
+  Require(IsWindowEnabled(GetDlgItem(dialog, IDOK)), "exact Unicode name did not enable deletion");
+  finish(dialog, IDCANCEL);
+  Require(changes == 3, "cancelling deletion changed an archive");
+  dialog = confirm(erase, L"Delete profile permanently?");
+  SetWindowTextW(GetDlgItem(dialog, 1201), L"Science & 星");
+  finish(dialog, IDOK);
+  Require(changes == 4 && managed == Managed::Absent && !IsWindowEnabled(erase) && !IsWindowEnabled(restore) &&
+              SendMessageW(combo, CB_GETCOUNT, 0, 0) == 0, "delete left a selected archive");
+  click(active);
+  ready();
+  Require(launches == 0 && admissions == 0, "profile management launched a game");
+  std::cout << "Profile folders, archive, restore, safe deletion, revision checks and cancellation passed\n";
+}
 void RecoveryCase(std::string_view mode) {
   DisposableGame game;
   const auto utf8 = game.path.u8string();
@@ -1868,6 +2040,7 @@ int main(int argc, char** argv) try {
         Require(GetWindowLongPtrW(GetDlgItem(window, id), GWL_STYLE) & WS_TABSTOP,
                 "interactive picker control is not keyboard reachable");
       Require(GetNextDlgTabItem(window, nullptr, FALSE) != nullptr, "picker has no native keyboard traversal");
+      ProfileManagement(window, geometry);
       Select(window, 1);
       Require(IsWindowEnabled(play) && Text(GetDlgItem(window, 102)).size() == 40,
               "long Unicode profile selection was lost or truncated");
@@ -1934,15 +2107,18 @@ int main(int argc, char** argv) try {
       reply_mode = 0;
       Wait([&] {
         return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3 &&
-               IsWindowEnabled(GetDlgItem(window, 105));
+               IsWindowEnabled(play);
       },
-           "quiet catalog recovery did not restore rows and Rename");
+           "quiet catalog recovery did not restore rows and Play");
+      Select(window, 1);
+      Require(IsWindowEnabled(GetDlgItem(window, 105)), "quiet catalog recovery did not restore named Rename");
       Unshifted(window, geometry);
       Require(launches == 1 && admissions == 1, "inspection or selection launched another game");
       PostMessageW(window, WM_CLOSE, 0, 0);
     } catch (...) {
       allow_inspection = true;
       allow_refresh = true;
+      CloseRecoveryDialogs();
       if (window && IsWindow(window)) {
         try {
           Wait([&] { return !IsWindow(window) || IsWindowEnabled(GetDlgItem(window, 106)); });
@@ -1953,11 +2129,11 @@ int main(int argc, char** argv) try {
       throw;
     }
   });
-  stfc::profiles::ShowWindowsLauncher(game.path, [] {
+  stfc::profiles::windows_ui::RunPicker(game.path, [] {
     Require(GetCurrentThreadId() != ui_thread.load(), "admission ran on the UI thread");
     ++admissions;
     return std::make_unique<Admission>();
-  });
+  }, {}, nullptr, stfc::profiles::WindowsLauncherPage::Play, FolderSink);
   controller.get();
   std::cout << "Native picker geometry passed: loading, ordinary, Unicode, running, launch, refresh, long error, empty "
                "and recovery\n";

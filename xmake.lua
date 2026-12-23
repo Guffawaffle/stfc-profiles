@@ -134,7 +134,7 @@ if is_plat("windows") then
                 add_files("adapters/windows_launcher/maintenance.cc", "adapters/windows_launcher/panel.cc")
             end
             add_packages("nlohmann_json")
-            add_syslinks("user32", "gdi32", "comctl32", "shell32", "advapi32", "bcrypt", "uxtheme", "dwmapi", "gdiplus")
+            add_syslinks("user32", "gdi32", "comctl32", "shell32", "ole32", "advapi32", "bcrypt", "uxtheme", "dwmapi", "gdiplus")
         target_end()
     end
 end
