@@ -25,6 +25,7 @@ using Json = nlohmann::json;
 constexpr UINT completed = WM_APP + 41;
 constexpr UINT reconcile = WM_APP + 42;
 constexpr UINT panel_changed = WM_APP + 43;
+constexpr UINT reveal_mod = WM_APP + 44;
 constexpr UINT_PTR observation_timer = 1;
 enum Control {
   profiles = 101,
@@ -121,6 +122,19 @@ struct Window {
   std::unique_ptr<windows_ui::MaintenancePanel> panel;
   std::unique_ptr<WindowsMaintenancePresentation> presentation;
   bool mod_selected = false, close_requested = false, presentation_registered = false, pending_mod_reveal = false;
+  bool profile_dialog = false;
+};
+// A shortcut can reach the owner through the dialog's nested message loop.
+// Keep Play selected until cancellation or the resulting catalog operation finishes.
+struct ProfileDialog {
+  HWND window;
+  Window& state;
+  ProfileDialog(HWND owner, Window& picker) : window(owner), state(picker) { state.profile_dialog = true; }
+  ~ProfileDialog() {
+    state.profile_dialog = false;
+    if (!state.busy && std::exchange(state.pending_mod_reveal, false))
+      PostMessageW(window, reveal_mod, 0, 0);
+  }
 };
 int PageOffset(const Window& state) { return state.maintenance ? 36 : 0; }
 bool ProfileInput(const Window& state) { return !state.mod_selected && (!state.panel || !state.panel->Busy()); }
@@ -376,13 +390,14 @@ void RunProfileAction(Window& state, const Json& request) {
   if (operation == "label") {
     if (!Named(&profile, state.archived) || profile.at("revision") != request.at("expectedRevision"))
       throw std::runtime_error("The selected folder changed. Refresh and try again.");
+    state.notice = warning;
     state.open(Wide(profile.at("directory").get<std::string>()));
-  } else {
-    state.completed_selection = profile.at("id").get<std::string>();
-    if (operation == "archive" || operation == "restore") {
-      state.completed_archived = operation == "archive";
-      state.notice = (state.completed_archived ? "Archived " : "Restored ") + profile.at("name").get<std::string>() + ".";
-    }
+    return;
+  }
+  state.completed_selection = profile.at("id").get<std::string>();
+  if (operation == "archive" || operation == "restore") {
+    state.completed_archived = operation == "archive";
+    state.notice = (state.completed_archived ? "Archived " : "Restored ") + profile.at("name").get<std::string>() + ".";
   }
   if (!warning.empty())
     state.notice += (state.notice.empty() ? "" : "\r\n") + warning;
@@ -421,6 +436,7 @@ void Begin(HWND window, Window& state, Json request) {
              : operation == "delete" ? L"Deleting profile…" : L"Loading profiles…");
   try {
     state.worker = std::thread([window, &state, request = std::move(request)] {
+      bool refreshing = false;
       try {
         if (request.at("operation") == "launcher-launch") {
           auto admission = state.admit();
@@ -437,10 +453,14 @@ void Begin(HWND window, Window& state, Json request) {
         } else if (request.at("operation") != "launcher-state") {
           RunProfileAction(state, request);
         }
-        if (request.at("operation") != "label" && request.at("operation") != "catalog-location")
+        if (request.at("operation") != "label" && request.at("operation") != "catalog-location") {
+          refreshing = true;
           state.reply = LauncherState(state, state.completed_archived, true);
+        }
       } catch (const std::exception& error) {
-        state.error = error.what();
+        if (refreshing && !state.notice.empty())
+          state.error = "Refresh failed. ";
+        state.error += error.what();
       } catch (...) {
         state.error = "The profile operation could not finish. Check sessions before retrying a launch.";
       }
@@ -475,6 +495,8 @@ void SyncPages(HWND window, Window& state) {
     ShowWindow(state.panel->Window(), state.mod_selected ? SW_SHOW : SW_HIDE);
   }
   Enable(window, state);
+  state.theme.ComboPrompt(GetDlgItem(window, profiles), state.busy ? L"Loading profiles…"
+                          : state.archived ? L"Choose an archived profile" : L"Choose a profile");
   InvalidateRect(GetDlgItem(window, active_view), nullptr, TRUE);
   InvalidateRect(GetDlgItem(window, archived_view), nullptr, TRUE);
   InvalidateRect(window, nullptr, TRUE);
@@ -489,7 +511,7 @@ void RegisterMaintenance(HWND window, Window& state) {
 }
 void SelectMod(HWND window, Window& state, bool reveal) {
   if (!state.maintenance || state.close_requested) return;
-  if (state.busy) {
+  if (state.busy || state.profile_dialog) {
     state.pending_mod_reveal |= reveal;
     return;
   }
@@ -538,9 +560,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         const auto primary = item.CtlID == profiles_tab || item.CtlID == mod_tab ? (state->mod_selected ? mod_tab : profiles_tab)
                            : item.CtlID == active_view || item.CtlID == archived_view ? (state->archived ? archived_view : active_view)
                            : state->archived ? restore_profile : play;
-        if (state->theme.DrawButton(item, primary) ||
-            state->theme.DrawCombo(item, state->busy ? L"Loading profiles…"
-                                       : state->archived ? L"Choose an archived profile" : L"Choose a profile"))
+        if (state->theme.DrawButton(item, primary) || state->theme.DrawCombo(item))
           return TRUE;
       }
       if (message == WM_MEASUREITEM && wparam == profiles) {
@@ -570,6 +590,12 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         Layout(window, *state);
         InvalidateRect(window, nullptr, TRUE);
       }
+      if (message == reveal_mod) {
+        SelectMod(window, *state, true);
+        return 0;
+      }
+      if (state->profile_dialog && (message == WM_COMMAND || message == WM_CLOSE))
+        return 0;
       if (message == WM_COMMAND && state->mod_selected && state->panel && state->panel->Reading()) {
         if (LOWORD(wparam) == IDCANCEL)
           SendMessageW(state->panel->Window(), WM_COMMAND, IDCANCEL, 0);
@@ -643,7 +669,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         state->status_error = true;
         state->theme.Error(GetDlgItem(window, status), true);
         EnableWindow(GetDlgItem(window, play), FALSE);
-        Text(window, Wide(state->notice.empty() ? state->error : state->notice + " Refresh failed. " + state->error));
+        Text(window, Wide(state->notice.empty() ? state->error : state->notice + "\r\n" + state->error));
       }
       SyncPages(window, *state);
       if (!state->busy && std::exchange(state->pending_mod_reveal, false))
@@ -690,6 +716,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         return 0;
       }
       if (id == repair) {
+        ProfileDialog dialog(window, *state);
         ShowWindowsProfileRecovery(state->game, window);
         Begin(window, *state, {{"operation", "launcher-state"}});
         return 0;
@@ -710,6 +737,7 @@ LRESULT CALLBACK Procedure(HWND window, UINT message, WPARAM wparam, LPARAM lpar
         // Freeze identity and revision before opening a nested dialog loop.
         const auto action = id == archive_profile ? "archive" : id == restore_profile ? "restore" : "delete";
         Json request{{"operation", action}, {"id", state->selection}, {"expectedRevision", entry->at("revision")}};
+        ProfileDialog dialog(window, *state);
         if (id != restore_profile && !windows_ui::ConfirmProfileChange(window, Wide(entry->at("name").get<std::string>()),
                                                                       Wide(state->selection), id == delete_profile))
           return 0;

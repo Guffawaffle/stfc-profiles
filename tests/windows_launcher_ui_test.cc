@@ -32,7 +32,7 @@ constexpr char managed_id[] = "44444444444444444444444444444444";
 enum class Managed { Absent, Active, Archived };
 std::atomic<Managed> managed = Managed::Absent;
 std::atomic_int opened = 0, archived_reads = 0, changes = 0;
-std::atomic_bool stale_selection = false;
+std::atomic_bool stale_selection = false, fail_folder = false;
 std::atomic<DWORD> ui_thread = 0;
 std::atomic_int requests = 0, admissions = 0, launches = 0, reply_mode = 0;
 std::atomic_int quiet_requests = 0, default_requests = 0, active_requests = 0;
@@ -536,6 +536,8 @@ void FolderSink(const std::filesystem::path& directory) {
   Require(GetCurrentThreadId() != ui_thread.load(), "Explorer dispatch blocked the UI thread");
   const auto expected = opened == 0 ? L"C:/fixture" : opened == 1 ? L"C:/fixture/profiles/星" : L"C:/fixture/archives/星";
   Require(directory == expected, "folder action did not follow the catalog response");
+  if (fail_folder.exchange(false))
+    throw std::runtime_error("Fixture Explorer failure.");
   ++opened;
 }
 struct Admission final : stfc::profiles::LauncherAdmission {};
@@ -1472,11 +1474,19 @@ void ProfileManagement(HWND window, const Geometry& geometry) {
   Require(!IsWindowVisible(play) && !IsWindowVisible(edit) && !IsWindowEnabled(erase) &&
               !IsWindowEnabled(restore) && Text(status).find(L"No archived") != std::wstring::npos,
           "empty archive retained active actions");
+  Capture(window, L"STFC_UI_FIXTURE_EMPTY_ARCHIVE_CAPTURE");
   managed = Managed::Active;
   click(active);
   ready();
   Require(SendMessageW(combo, CB_GETCURSEL, 0, 0) == 2, "returning from Archived lost the active selection");
   Select(window, 3);
+  fail_folder = true;
+  click(folder);
+  ready();
+  Require(opened == 1 && Text(status) == L"Fixture label warning.\r\nFixture Explorer failure.",
+          "Explorer failure hid the label warning or reported a refresh failure");
+  click(refresh);
+  ready();
   SetWindowTextW(edit, L"Draft name");
   click(folder);
   ready();
@@ -1908,6 +1918,7 @@ void ConsolidatedCase() {
       Require(SendDlgItemMessageW(panel, 503, CB_GETCURSEL, 0, 0) == CB_ERR &&
                   !IsWindowEnabled(GetDlgItem(panel, 507)) && !IsWindowEnabled(GetDlgItem(panel, 504)),
               "unrecommended version was implicitly selected");
+      Capture(window, L"STFC_UI_FIXTURE_VERSION_PROMPT_CAPTURE");
       SendMessageW(panel, WM_COMMAND, 507, 0);
       Require(producer.installations == 0, "empty version selection reached the installation producer");
       Require(IsWindowVisible(GetDlgItem(panel, 509)) && Text(GetDlgItem(panel, 509)) == L"Fix shortcuts",
@@ -1961,6 +1972,7 @@ void ConsolidatedCase() {
                   IsWindowEnabled(GetDlgItem(panel, 509)) && Text(GetDlgItem(panel, 509)) == L"Reopen games" &&
                   Text(GetDlgItem(panel, 505)).starts_with(L"Fixture install completed; some games need reopening."),
               "operation exception or offline history hid the freshly inspected recovery action");
+      Capture(window, L"STFC_UI_FIXTURE_EMPTY_VERSIONS_CAPTURE");
       CheckPanelReader(window, panel, producer, geometry, 512,
                        {L"some games need reopening.", L"Release discovery unavailable"});
       PostMessageW(panel, WM_COMMAND, 509, 0);
@@ -1980,9 +1992,29 @@ void ConsolidatedCase() {
       ShowWindowsLauncher(game.path, never_admit, {}, &options, WindowsLauncherPage::Mod);
       Require(IsWindowVisible(panel), "Mod entry did not select the existing launcher from Play");
       PanelUnshifted(window, geometry);
+
+      reply_mode = 0;
+      managed = Managed::Active;
+      for (const int answer : {IDCANCEL, IDOK}) {
+        SendMessageW(window, WM_COMMAND, 113, 0);
+        Wait([&] { return !IsWindowVisible(panel) && IsWindowEnabled(GetDlgItem(window, 106)) &&
+                          SendDlgItemMessageW(window, 101, CB_GETCOUNT, 0, 0) == 4; });
+        Select(window, 3);
+        PostMessageW(GetDlgItem(window, 119), BM_CLICK, 0, 0);
+        const auto dialog = RecoveryDialog(L"Archive profile?");
+        Require(ShowExistingWindowsMaintenanceView(game.path, "repair") && !IsWindowVisible(panel) &&
+                    IsWindow(dialog) && changes == 0, "Mod shortcut interrupted archive confirmation");
+        PostMessageW(dialog, WM_COMMAND, answer, 0);
+        Wait([&] { return !IsWindow(dialog) && IsWindowVisible(panel); },
+             "deferred Mod shortcut did not reveal the panel");
+        Require(answer == IDCANCEL ? changes == 0 && managed == Managed::Active
+                                   : changes == 1 && managed == Managed::Archived && archived_reads > 0,
+                "deferred Mod shortcut changed or dropped the archive decision");
+      }
       Require(admissions == 0 && launches == 0, "maintenance navigation launched a game");
       PostMessageW(window, WM_CLOSE, 0, 0);
     } catch (...) {
+      CloseRecoveryDialogs();
       CloseFixture(window, producer);
       throw;
     }
@@ -2062,6 +2094,7 @@ int main(int argc, char** argv) try {
               "picker window can resize independently of its fixed layout");
       const auto combo = GetDlgItem(window, 101), play = GetDlgItem(window, 103), refresh = GetDlgItem(window, 106);
       Require(!IsWindowEnabled(play) && launches == 0 && admissions == 0, "loading admitted a launch");
+      Capture(window, L"STFC_UI_FIXTURE_LOADING_CAPTURE");
       allow_inspection = true;
       Wait([&] { return IsWindowEnabled(refresh) && SendMessageW(combo, CB_GETCOUNT, 0, 0) == 3; });
       Unshifted(window, geometry);

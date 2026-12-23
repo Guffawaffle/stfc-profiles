@@ -46,6 +46,7 @@ class Theme {
   HFONT body_ = nullptr, small_ = nullptr, strong_ = nullptr, title_ = nullptr;
   HBRUSH background_brush_ = nullptr, surface_brush_ = nullptr, field_brush_ = nullptr;
   bool high_contrast_ = false;
+  std::wstring combo_prompt_;
   RECT fitted_work_area_{};
   static constexpr auto surface_property = L"STFCProfiles.Surface";
   static constexpr auto muted_property = L"STFCProfiles.Muted";
@@ -342,9 +343,9 @@ class Theme {
     }
     return result;
   }
-  static void ComboText(HWND window, UINT index, wchar_t* text, int capacity, const wchar_t* placeholder) {
+  void ComboText(HWND window, UINT index, wchar_t* text, int capacity) const {
     if (index == static_cast<UINT>(-1)) {
-      lstrcpynW(text, placeholder, capacity);
+      lstrcpynW(text, combo_prompt_.c_str(), capacity);
       return;
     }
     const auto length = SendMessageW(window, CB_GETLBTEXTLEN, index, 0);
@@ -383,7 +384,7 @@ class Theme {
         theme.Round(dc, rect, theme.field, outline, 8);
       }
       wchar_t label[256]{};
-      ComboText(window, static_cast<UINT>(SendMessageW(window, CB_GETCURSEL, 0, 0)), label, 256, L"Choose a profile");
+      theme.ComboText(window, static_cast<UINT>(SendMessageW(window, CB_GETCURSEL, 0, 0)), label, 256);
       auto content = rect;
       content.left += theme.Px(12);
       content.right -= theme.Px(40);
@@ -675,7 +676,14 @@ public:
     SetBkMode(dc, OPAQUE);
     return reinterpret_cast<LRESULT>(input ? field_brush_ : card ? surface_brush_ : background_brush_);
   }
-  bool DrawCombo(const DRAWITEMSTRUCT& item, const wchar_t* placeholder) const {
+  // Each page owns a theme and one dropdown. Both paint paths use the same prompt.
+  void ComboPrompt(HWND control, const wchar_t* prompt) {
+    if (combo_prompt_ != prompt) {
+      combo_prompt_ = prompt;
+      InvalidateRect(control, nullptr, FALSE);
+    }
+  }
+  bool DrawCombo(const DRAWITEMSTRUCT& item) const {
     if (item.CtlType != ODT_COMBOBOX)
       return false;
     // The closed selection and chevron share one paint pass in ComboProcedure.
@@ -690,7 +698,7 @@ public:
     FillRect(item.hDC, &item.rcItem, fill);
     DeleteObject(fill);
     wchar_t label[256]{};
-    ComboText(item.hwndItem, item.itemID, label, 256, placeholder);
+    ComboText(item.hwndItem, item.itemID, label, 256);
     auto rect = item.rcItem;
     rect.left += Px(12);
     rect.right -= Px(12);
