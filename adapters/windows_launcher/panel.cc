@@ -89,9 +89,13 @@ struct MaintenancePanel::Impl {
   static bool HasNotes(const WindowsMaintenancePanelChoice *choice) {
     return choice && choice->published && choice->notes.find_first_not_of(" \t\r\n") != std::string::npos;
   }
+  const wchar_t *ChoicePrompt() const {
+    return snapshot.choices.empty() ? L"No available versions" : L"Choose a version";
+  }
   void Buttons() {
     const bool enabled = reading == browse && !busy && !external_busy && !confirming && !close_requested;
     const auto *choice = Choice();
+    theme.ComboPrompt(GetDlgItem(window, choices), busy ? L"Loading…" : ChoicePrompt());
     EnableWindow(GetDlgItem(window, choices), enabled && !snapshot.choices.empty());
     EnableWindow(GetDlgItem(window, refresh), enabled);
     EnableWindow(GetDlgItem(window, prereleases), enabled && options.supports_prerelease_filter);
@@ -147,7 +151,6 @@ struct MaintenancePanel::Impl {
     }
     SetDlgItemTextW(window, reader_title, title.c_str());
     SetDlgItemTextW(window, reader, text.c_str());
-    ShowScrollBar(GetDlgItem(window, reader), SB_VERT, TRUE);
     SendDlgItemMessageW(window, reader, EM_SETSEL, 0, 0);
     SendDlgItemMessageW(window, reader, EM_SCROLLCARET, 0, 0);
     Page(source);
@@ -157,7 +160,7 @@ struct MaintenancePanel::Impl {
     selection = choice ? choice->key : std::string{};
     std::wstring guidance;
     if (!choice)
-      guidance = snapshot.choices.empty() ? L"No available versions" : L"Choose a version";
+      guidance = ChoicePrompt();
     else if (!choice->hint.empty())
       guidance = PanelWide(choice->hint);
     else if (choice->published && !HasNotes(choice))
@@ -370,10 +373,7 @@ struct MaintenancePanel::Impl {
         return 1;
       case WM_DRAWITEM: {
         const auto &item = *reinterpret_cast<DRAWITEMSTRUCT *>(lparam);
-        if (state->theme.DrawButton(item, install) ||
-            state->theme.DrawCombo(item, state->busy ? L"Loading…" : state->snapshot.choices.empty()
-                                                                           ? L"No available versions"
-                                                                           : L"Choose a version"))
+        if (state->theme.DrawButton(item, install) || state->theme.DrawCombo(item))
           return TRUE;
         break;
       }

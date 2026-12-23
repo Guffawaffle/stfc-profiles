@@ -67,6 +67,25 @@ command evidence in `artifacts/windows-launcher-tests/`:
 pwsh -NoLogo -NoProfile -File .\scripts\Test-WindowsLauncher.ps1 -Capture
 ```
 
+## Manage profiles on Windows
+
+On **Play**, choose **Active** or **Archived**. Select a named profile and
+choose **Open profile folder** to see its files in File Explorer. With Default
+or no profile selected, **Open Profiles folder** opens the shared folder at
+`%LOCALAPPDATA%\STFC Profiles`. Default uses the existing Windows login.
+
+Close the profile's game before moving or deleting it.
+
+- **Archive profile** keeps the login, settings, logs and browser data together.
+- Under **Archived**, **Restore profile** moves it back to **Active** so you can play.
+- **Delete permanently** is available only for an archived profile. Check the
+  profile ID and type the exact name to confirm. This deletes local data and
+  cannot be undone.
+
+Compact windows use shorter button labels.
+
+## Build verification
+
 Adapter archive compilation does not qualify a game runtime. See
 [integration](docs/INTEGRATION.md) and [remaining work](docs/ROADMAP.md).
 macOS storage/loading qualification remains open.

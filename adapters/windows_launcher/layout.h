@@ -12,8 +12,26 @@ struct PickerLayout {
   int width, height, footer;
   bool compact, dense;
   Box profile_label, combo, name_label, name, create, rename, status_label, status, progress, refresh, primary,
-      installation, name_field;
+      installation, name_field, active, archived, folder, archive, repair, archive_hint, erase, restore;
   std::array<Box, 2> cards;
+  void PlaceManagement(int primary_y, int primary_height) {
+    const int gap = dense ? 6 : 10;
+    archived = {width - 124, compact ? 12 : 30, 100, 34};
+    active = {archived.x - 94, archived.y, 88, 34};
+    const int folder_width = dense ? 112 : 172;
+    combo.width -= folder_width + gap;
+    folder = {combo.x + combo.width + gap, combo.y, folder_width, 36};
+    const int erase_width = dense ? 106 : 172;
+    erase = {folder.x + folder.width - erase_width, dense ? rename.y : name_label.y + 5,
+             erase_width, rename.height};
+    archive_hint = {combo.x, dense ? erase.y + 4 : name_label.y, erase.x - gap - combo.x,
+                    dense ? erase.height - 4 : rename.y + rename.height - name_label.y};
+    repair = {refresh.x + refresh.width + gap, refresh.y, dense ? 86 : 178, refresh.height};
+    archive = {repair.x + repair.width + gap, refresh.y, dense ? 96 : 138, refresh.height};
+    const int left = archive.x + archive.width + gap;
+    primary = {left, primary_y, width - 24 - left, primary_height};
+    restore = {archive.x, primary_y, width - 24 - archive.x, primary_height};
+  }
   explicit PickerLayout(ClientSize available, bool embedded_page = false)
       : width(std::min(620, available.width)), height(std::min(566, available.height)),
         compact(width < 620 || height < 566), dense(false) {
@@ -32,8 +50,8 @@ struct PickerLayout {
       status_label = {44, 348, 532, 16};
       status = {44, 370, 532, 56};
       progress = {24, 456, 572, 4};
-      refresh = {24, 494, 112, 40};
-      primary = {364, 490, 232, 48};
+      refresh = {24, 494, 92, 40};
+      PlaceManagement(490, 48);
       installation = InstallationFooter(width, height);
       name_field = {44, 246, 280, 42};
       cards = {Box{24, 120, 572, 196}, Box{24, 332, 572, 112}};
@@ -60,8 +78,8 @@ struct PickerLayout {
       status = {116, 164, width - 156, footer - 170};
       cards = {Box{24, top, width - 48, form_height}, Box{24, 162, width - 48, footer - 168}};
       progress = {24, footer - 6, width - 48, 3};
-      refresh = {24, footer + 4, 80, 26};
-      primary = {width - 224, footer + 2, 200, 28};
+      refresh = {24, footer + 4, 82, 26};
+      PlaceManagement(footer + 2, 28);
       installation = InstallationFooter(width, height);
       return;
     }
@@ -75,8 +93,8 @@ struct PickerLayout {
       status = {40, status_top + 32, width - 80, status_bottom - status_top - 44};
     }
     progress = {24, footer - (dense ? 8 : 12), width - 48, 3};
-    refresh = {24, footer + 8, dense ? 80 : 112, dense ? 32 : 36};
-    primary = {width - 24 - (dense ? 200 : 208), footer + 6, dense ? 200 : 208, dense ? 36 : 40};
+    refresh = {24, footer + 8, dense ? 82 : 92, dense ? 32 : 36};
+    PlaceManagement(footer + 6, dense ? 36 : 40);
     installation = InstallationFooter(width, height);
   }
 };

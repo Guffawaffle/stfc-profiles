@@ -214,6 +214,20 @@ preserve the selected profile, typed name, focus and control geometry. Updates
 that would rebuild an open profile menu wait until it closes, preserving the
 player's browsing selection. Refresh remains available for an explicit reload.
 
+The Windows picker scopes both refresh and idle observation to **Active** or
+**Archived**. Only an explicit active refresh may ensure Default. Named folder
+access refreshes the advisory label using the selected ID, revision and archive
+state, then opens the catalog-returned directory. Default and an empty selection
+open the Profiles root. The copyable footer still identifies the game installation.
+
+Archive and restore follow the same ID into the other view. Returning from
+Archived remembers the prior active selection when available. Archived profiles
+cannot launch. Choosing Archived manually or deleting a profile leaves no
+archive selected. Archive and permanent deletion default to Cancel and display
+the selected name and immutable ID. Deletion also requires the exact name.
+The catalog rechecks the captured revision and session exclusion before a move
+or deletion. The picker never moves or deletes files itself.
+
 The preferred client areas are 620 by 566 logical pixels for the picker and
 900 by 636 for maintenance. A compact layout fits smaller monitor work areas,
 including their taskbar and current DPI. The layout is chosen at creation and
@@ -228,9 +242,11 @@ reserved rectangles through loading, empty data, selection, progress, errors,
 retry and completion. Alternate action labels never resize a button. Long text
 scrolls or truncates inside its existing slot. Table columns never auto-size;
 progress updates preserve selection and the top visible row. The table and
-diagnostics reserve their scroll rails even when their contents are short.
-The dropdown uses a flat rounded outline and a separate chevron area. Text and
-table scrollbars use the matching palette while Windows retains their native
+diagnostics reserve the same width for scrolling even when their contents are
+short. Text controls only show a scrollbar when the wrapped text overflows.
+The dropdown paints the selection and chevron together. Keyboard focus
+strengthens the outer border without covering the arrow. Text and table
+scrollbars use the matching palette while Windows retains their native
 scrolling and accessibility behavior; high contrast uses system scrollbar paint.
 
 Only a deliberate monitor/DPI change rescales the logical layout. Status or
