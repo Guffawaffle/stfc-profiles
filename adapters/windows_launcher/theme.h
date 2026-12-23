@@ -215,18 +215,55 @@ class Theme {
     }
     return DefSubclassProc(window, message, wparam, lparam);
   }
+  static void FitTextScrollBar(HWND window) {
+    // Keep the same wrapping width whether the native scrollbar is present
+    // or not. A disabled system rail can repaint itself over our dark surface.
+    const auto rail = GetSystemMetricsForDpi(SM_CXVSCROLL, GetDpiForWindow(window));
+    const auto margin = [&](bool visible) {
+      const auto current = SendMessageW(window, EM_GETMARGINS, 0, 0);
+      const int right = LOWORD(current) + (visible ? 0 : rail);
+      if (HIWORD(current) != right)
+        SendMessageW(window, EM_SETMARGINS, EC_RIGHTMARGIN, MAKELPARAM(0, right));
+    };
+    const bool visible = (GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL) != 0;
+    margin(visible);
+    RECT area{};
+    SendMessageW(window, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&area));
+    const auto dc = GetDC(window);
+    if (!dc)
+      return;
+    const auto previous = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(window, WM_GETFONT, 0, 0)));
+    TEXTMETRICW metrics{};
+    GetTextMetricsW(dc, &metrics);
+    SelectObject(dc, previous);
+    ReleaseDC(window, dc);
+    if (metrics.tmHeight <= 0 || area.bottom <= area.top)
+      return;
+    const auto lines = SendMessageW(window, EM_GETLINECOUNT, 0, 0);
+    const bool overflow = lines > std::max(1L, (area.bottom - area.top) / metrics.tmHeight);
+    if (visible != overflow) {
+      ShowScrollBar(window, SB_VERT, overflow);
+      margin(overflow);
+      RedrawWindow(window, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
+    }
+  }
   static LRESULT CALLBACK ReadOnlyProcedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam, UINT_PTR id,
                                             DWORD_PTR) {
     if (message == WM_GETDLGCODE && (wparam == VK_TAB || wparam == VK_ESCAPE))
       return DefSubclassProc(window, message, wparam, lparam) & ~(DLGC_WANTTAB | DLGC_WANTALLKEYS);
     if (message == WM_NCDESTROY)
       RemoveWindowSubclass(window, ReadOnlyProcedure, id);
-    return DefSubclassProc(window, message, wparam, lparam);
+    const auto result = DefSubclassProc(window, message, wparam, lparam);
+    // Place sets the font after every layout/DPI change. Avoid WM_SIZE here:
+    // ShowScrollBar sends another size notification synchronously.
+    if (message == WM_SETTEXT || message == WM_SETFONT)
+      FitTextScrollBar(window);
+    return result;
   }
   void PaintScrollBar(HWND window, HDC supplied = nullptr) const {
     // Paint the existing non-client scrollbar. Windows still owns its range,
     // hit testing, drag tracking, keyboard behavior and accessibility object.
-    if (high_contrast_)
+    if (high_contrast_ || !(GetWindowLongPtrW(window, GWL_STYLE) & WS_VSCROLL))
       return;
     SCROLLBARINFO bar{sizeof(bar)};
     if (!GetScrollBarInfo(window, OBJID_VSCROLL, &bar) ||
@@ -290,8 +327,12 @@ class Theme {
     case WM_VSCROLL:
     case WM_MOUSEWHEEL:
     case WM_NCMOUSEMOVE:
+    case WM_NCMOUSELEAVE:
     case WM_NCLBUTTONDOWN:
     case WM_NCLBUTTONUP:
+    case WM_CAPTURECHANGED:
+    case WM_SHOWWINDOW:
+    case WM_SETFONT:
     case WM_KEYDOWN:
     case WM_SETTEXT:
     case WM_SIZE:
@@ -327,9 +368,20 @@ class Theme {
       RECT rect{};
       GetClientRect(window, &rect);
       FillRect(dc, &rect, theme.surface_brush_);
-      const bool active = GetFocus() == window || SendMessageW(window, CB_GETDROPPEDSTATE, 0, 0);
+      const bool focused = GetFocus() == window;
+      const bool keyboard = focused && !(SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+      const bool active = focused || SendMessageW(window, CB_GETDROPPEDSTATE, 0, 0);
       const auto outline = active ? theme.accent : Blend(theme.muted, theme.surface, 35);
-      theme.Round(dc, rect, theme.field, outline, 8);
+      if (keyboard && !theme.high_contrast_) {
+        // A single stronger focus outline leaves the divider and arrow clear.
+        const auto ring = GetRValue(theme.field) > 128 ? Blend(theme.accent, theme.text, 50) : outline;
+        theme.Round(dc, rect, ring, ring, 8);
+        auto inner = rect;
+        InflateRect(&inner, -theme.Px(2), -theme.Px(2));
+        theme.Round(dc, inner, theme.field, theme.field, 5);
+      } else {
+        theme.Round(dc, rect, theme.field, outline, 8);
+      }
       wchar_t label[256]{};
       ComboText(window, static_cast<UINT>(SendMessageW(window, CB_GETCURSEL, 0, 0)), label, 256, L"Choose a profile");
       auto content = rect;
@@ -353,9 +405,10 @@ class Theme {
       LineTo(dc, middle + theme.Px(4), center - theme.Px(2));
       SelectObject(dc, old);
       DeleteObject(pen);
-      if (GetFocus() == window && !(SendMessageW(window, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+      if (keyboard && theme.high_contrast_) {
         auto focus = rect;
         InflateRect(&focus, -theme.Px(4), -theme.Px(4));
+        focus.right = content.right;
         DrawFocusRect(dc, &focus);
       }
       RestoreDC(dc, saved);
@@ -366,8 +419,13 @@ class Theme {
     if (message == WM_NCDESTROY)
       RemoveWindowSubclass(window, ComboProcedure, id);
     const auto result = DefSubclassProc(window, message, wparam, lparam);
-    if (message == CB_SETCURSEL || message == CB_RESETCONTENT || message == WM_ENABLE || message == WM_SETFOCUS ||
-        message == WM_KILLFOCUS || message == WM_LBUTTONUP)
+    // A native close or focus transition can draw the stock button directly
+    // into the field. Repaint the entire face after the control finishes.
+    if (message == CB_SHOWDROPDOWN || message == WM_LBUTTONDOWN || message == WM_LBUTTONUP ||
+        message == WM_CAPTURECHANGED || message == WM_SETFOCUS || message == WM_KILLFOCUS ||
+        message == WM_KEYDOWN || message == WM_KEYUP || message == WM_CANCELMODE)
+      RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
+    else if (message == CB_SETCURSEL || message == CB_RESETCONTENT || message == WM_ENABLE || message == WM_UPDATEUISTATE)
       InvalidateRect(window, nullptr, FALSE);
     return result;
   }
@@ -560,10 +618,12 @@ public:
       SetWindowSubclass(child, ButtonProcedure, 1, 0);
     else if (lstrcmpW(kind, L"BUTTON") == 0 && (styles & BS_TYPEMASK) == BS_AUTOCHECKBOX)
       SetWindowSubclass(child, CheckBoxProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
-    if (lstrcmpW(kind, L"EDIT") == 0 && (styles & ES_READONLY) && (styles & ES_MULTILINE))
+    if (lstrcmpW(kind, L"EDIT") == 0 && (styles & ES_READONLY) && (styles & ES_MULTILINE)) {
+      SetWindowTheme(child, L"", L"");
       SetWindowSubclass(child, ReadOnlyProcedure, 1, 0);
-    if (styles & WS_VSCROLL)
       SetWindowSubclass(child, ScrollBarProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
+      FitTextScrollBar(child);
+    }
     if (lstrcmpW(kind, L"COMBOBOX") == 0) {
       SetWindowTheme(child, L"", L"");
       SetWindowLongPtrW(child, GWL_STYLE, GetWindowLongPtrW(child, GWL_STYLE) & ~WS_BORDER);
@@ -572,6 +632,9 @@ public:
       SetWindowPos(child, nullptr, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
       SetWindowSubclass(child, ComboProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
+      COMBOBOXINFO info{sizeof(info)};
+      if (GetComboBoxInfo(child, &info) && info.hwndList)
+        SetWindowSubclass(info.hwndList, ScrollBarProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
     }
     if (lstrcmpW(kind, PROGRESS_CLASSW) == 0) {
       SetWindowLongPtrW(child, GWL_STYLE, GetWindowLongPtrW(child, GWL_STYLE) & ~WS_BORDER);
@@ -615,8 +678,14 @@ public:
   bool DrawCombo(const DRAWITEMSTRUCT& item, const wchar_t* placeholder) const {
     if (item.CtlType != ODT_COMBOBOX)
       return false;
+    // The closed selection and chevron share one paint pass in ComboProcedure.
+    // The native edit rectangle extends into that chevron at some DPI scales.
+    if (item.itemState & ODS_COMBOBOXEDIT) {
+      InvalidateRect(item.hwndItem, nullptr, FALSE);
+      return true;
+    }
     const auto saved = SaveDC(item.hDC);
-    const bool selected = (item.itemState & ODS_SELECTED) && !(item.itemState & ODS_COMBOBOXEDIT);
+    const bool selected = (item.itemState & ODS_SELECTED) != 0;
     const auto fill = CreateSolidBrush(selected ? accent : field);
     FillRect(item.hDC, &item.rcItem, fill);
     DeleteObject(fill);

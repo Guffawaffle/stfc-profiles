@@ -196,7 +196,6 @@ void FitLayout(HWND window, Window& state) {
 }
 void Text(HWND window, const std::wstring& text) {
   SetDlgItemTextW(window, status, text.c_str());
-  ShowScrollBar(GetDlgItem(window, status), SB_VERT, TRUE);
 }
 void Enable(HWND window, const Window& state) {
   const bool enabled = !state.busy && ProfileInput(state);

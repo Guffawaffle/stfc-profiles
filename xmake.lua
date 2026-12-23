@@ -111,6 +111,7 @@ if is_plat("windows") then
     target("stfc-profiles-windows-launcher")
         set_kind("static")
         set_default(false)
+        set_encodings("utf-8")
         add_deps("stfc-profiles-core")
         add_files("adapters/windows_launcher/launcher.cc", "adapters/windows_launcher/maintenance.cc", "adapters/windows_launcher/panel.cc")
         add_syslinks("user32", "gdi32", "comctl32", "uxtheme", "dwmapi")

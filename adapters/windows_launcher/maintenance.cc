@@ -335,9 +335,6 @@ void Status(HWND window, const wchar_t* text) {
   if (!edit)
     return;
   SetWindowTextW(edit, text);
-  // Always reserve the diagnostic's scroll rail; a long error may scroll inside
-  // this slot, but it never adds height or moves the footer.
-  ShowScrollBar(edit, SB_VERT, TRUE);
 }
 void Status(HWND window, const std::wstring& text) { Status(window, text.c_str()); }
 
@@ -376,7 +373,6 @@ void Layout(HWND window, Window& state) {
   if (SendMessageW(header, HDM_LAYOUT, 0, reinterpret_cast<LPARAM>(&header_layout)))
     SetWindowPos(header, header_position.hwndInsertAfter, header_position.x, header_position.y, header_position.cx,
                  header_position.cy, header_position.flags | SWP_NOACTIVATE);
-  ShowScrollBar(GetDlgItem(window, status), SB_VERT, TRUE);
 }
 void FitLayout(HWND window, Window& state) {
   state.layout = windows_ui::MaintenanceLayout(state.theme.AvailableClient(window));

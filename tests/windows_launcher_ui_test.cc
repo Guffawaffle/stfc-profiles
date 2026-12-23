@@ -1386,6 +1386,49 @@ void CloseRecoveryDialogs() {
     std::this_thread::sleep_for(20ms);
   }
 }
+void PickerRepaints(HWND window, const Geometry& geometry) {
+  const auto combo = GetDlgItem(window, 101), status = GetDlgItem(window, 107);
+  const auto original = Text(status);
+  const auto short_text = [&] {
+    Require(!(GetWindowLongPtrW(status, GWL_STYLE) & WS_VSCROLL),
+            "short session details kept a native scrollbar");
+  };
+  short_text();
+  RECT short_area{};
+  SendMessageW(status, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&short_area));
+  SetWindowTextW(status, std::wstring(800, L'W').c_str());
+  Require((GetWindowLongPtrW(status, GWL_STYLE) & WS_VSCROLL) != 0, "wrapped text lost its scrollbar");
+  RECT long_area{};
+  SendMessageW(status, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&long_area));
+  Require(short_area.right == long_area.right, "overflow shifted the session text margin");
+  ScrollableDiagnostic(status);
+  SetWindowTextW(status, original.c_str());
+  short_text();
+  Focus(combo);
+  SendMessageW(window, WM_CHANGEUISTATE, MAKEWPARAM(UIS_CLEAR, UISF_HIDEFOCUS), 0);
+  SendMessageW(combo, CB_SHOWDROPDOWN, TRUE, 0);
+  SendMessageW(combo, CB_SHOWDROPDOWN, FALSE, 0);
+  Flushed(window);
+  Require(Focused() == combo && !SendMessageW(combo, CB_GETDROPPEDSTATE, 0, 0),
+          "picker lost focus after the dropdown closed");
+  // Windows may send an incremental edit-item draw with a rectangle wider
+  // than the label. Only the full face renderer may paint over the chevron.
+  const auto dc = CreateCompatibleDC(nullptr);
+  const auto bitmap = CreateBitmap(240, 32, 1, 1, nullptr);
+  const auto old = SelectObject(dc, bitmap);
+  PatBlt(dc, 0, 0, 240, 32, WHITENESS);
+  DRAWITEMSTRUCT item{ODT_COMBOBOX, 101, 0, ODA_FOCUS, ODS_COMBOBOXEDIT | ODS_FOCUS, combo, dc, {0, 0, 240, 32}};
+  const auto handled = SendMessageW(window, WM_DRAWITEM, 101, reinterpret_cast<LPARAM>(&item));
+  const auto untouched = GetPixel(dc, 230, 16) == RGB(255, 255, 255);
+  SelectObject(dc, old);
+  DeleteObject(bitmap);
+  DeleteDC(dc);
+  Require(handled && untouched, "native edit repaint overwrote the picker chevron");
+  Capture(window, L"STFC_UI_FIXTURE_FOCUS_CAPTURE");
+  short_text();
+  Unshifted(window, geometry);
+  std::cout << "Picker dropdown focus, incremental drawing and short/long session scrollbars passed\n";
+}
 void ProfileManagement(HWND window, const Geometry& geometry) {
   const auto combo = GetDlgItem(window, 101), edit = GetDlgItem(window, 102), play = GetDlgItem(window, 103),
              refresh = GetDlgItem(window, 106), status = GetDlgItem(window, 107), active = GetDlgItem(window, 116),
@@ -1447,7 +1490,10 @@ void ProfileManagement(HWND window, const Geometry& geometry) {
               !IsWindowEnabled(archive), "stale archive selection remained actionable");
   click(refresh);
   ready();
+  Require(Text(archive).ends_with(L"\u2026") && Text(erase).ends_with(L"\u2026"),
+          "profile button ellipses were misdecoded");
   Capture(window, L"STFC_UI_FIXTURE_ACTIVE_CAPTURE");
+  PickerRepaints(window, geometry);
   finish(confirm(archive, L"Archive profile?"), IDOK);
   Require(changes == 1 && IsWindowEnabled(restore) && IsWindowEnabled(erase) && !IsWindowVisible(play) &&
               !IsWindowEnabled(play) && !IsWindowEnabled(GetDlgItem(window, 104)) &&

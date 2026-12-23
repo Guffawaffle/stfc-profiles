@@ -147,7 +147,6 @@ struct MaintenancePanel::Impl {
     }
     SetDlgItemTextW(window, reader_title, title.c_str());
     SetDlgItemTextW(window, reader, text.c_str());
-    ShowScrollBar(GetDlgItem(window, reader), SB_VERT, TRUE);
     SendDlgItemMessageW(window, reader, EM_SETSEL, 0, 0);
     SendDlgItemMessageW(window, reader, EM_SCROLLCARET, 0, 0);
     Page(source);

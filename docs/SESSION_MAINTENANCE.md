@@ -242,9 +242,11 @@ reserved rectangles through loading, empty data, selection, progress, errors,
 retry and completion. Alternate action labels never resize a button. Long text
 scrolls or truncates inside its existing slot. Table columns never auto-size;
 progress updates preserve selection and the top visible row. The table and
-diagnostics reserve their scroll rails even when their contents are short.
-The dropdown uses a flat rounded outline and a separate chevron area. Text and
-table scrollbars use the matching palette while Windows retains their native
+diagnostics reserve the same width for scrolling even when their contents are
+short. Text controls only show a scrollbar when the wrapped text overflows.
+The dropdown paints the selection and chevron together. Keyboard focus
+strengthens the outer border without covering the arrow. Text and table
+scrollbars use the matching palette while Windows retains their native
 scrolling and accessibility behavior; high contrast uses system scrollbar paint.
 
 Only a deliberate monitor/DPI change rescales the logical layout. Status or
